@@ -1,0 +1,6 @@
+{
+  "name": "OFF ROAD EXPERIENCE",
+  "description": "A cinematic open-world 4x4 driving game inspired by the misty tea plantations, shola forests, streams, and muddy banana plantation trails of Munnar, Kerala.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
