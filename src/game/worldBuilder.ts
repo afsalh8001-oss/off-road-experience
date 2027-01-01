@@ -2,9 +2,13 @@ import * as THREE from 'three';
 import {
   CHUNK_SIZE,
   getBiomeAt,
+  getMudPools,
   getRoadInfo,
   getRoadNodes,
   getStreamCrossings,
+  getSummitLayout,
+  getTrailBoulders,
+  getTrailDetailAt,
   groundHeightAt,
   MUD_FULL_S,
   noise2D,
@@ -14,6 +18,10 @@ import {
 } from './worldMath';
 import type { ProceduralTextureLibrary } from './textures';
 import type { GraphicsPreset } from './settings';
+import type { LightingPalette } from './dayNightWeather';
+import { createWorldExtras, type ElephantCrossingInfo } from './worldExtras';
+import { createSummitScene, type SummitInteractionTarget } from './summitScene';
+import { createRealisticSky } from './atmosphere/realisticSky';
 
 export interface RippleEvent {
   x: number;
@@ -36,11 +44,24 @@ export interface MunnarWorld {
       leafTranslucency: boolean;
       waterRipples: boolean;
       godRays: boolean;
+      dt?: number;
+      palette?: LightingPalette;
+      rainIntensity?: number;
+      wetness?: number;
+      puddleFill?: number;
+      waterfallBoost?: number;
+      rainbowIntensity?: number;
+      lightningFlash?: number;
     }
-  ) => void;
+  ) => ElephantCrossingInfo;
   addWaterRipple: (x: number, z: number, elapsed: number, strength?: number) => void;
+  stampTyreTrack: (x: number, y: number, z: number, heading: number, wetness: number) => void;
+  getSummitInteractionTarget: (x: number, z: number) => SummitInteractionTarget;
+  radioWorldPos: THREE.Vector3;
   setEnvMap: (envMap: THREE.Texture | null) => void;
   setPreset: (preset: GraphicsPreset) => void;
+  applyFrustumCulling: (camera: THREE.PerspectiveCamera) => void;
+  restoreAllChunksVisible: () => void;
   dispose: () => void;
 }
 
@@ -51,6 +72,9 @@ interface ChunkEntry {
   group: THREE.Group;
   geometries: THREE.BufferGeometry[];
   instancedMeshes: THREE.InstancedMesh[];
+  microMeshes: THREE.InstancedMesh[];
+  midMeshes: THREE.InstancedMesh[];
+  boundingSphere: THREE.Sphere;
 }
 
 const MAX_RIPPLES = 8;
@@ -88,52 +112,15 @@ export function createMunnarWorld(
   );
   let rippleCursor = 0;
 
-  // --- 1. CUSTOM ATMOSPHERIC SKY DOME ---
-  const skyGeo = new THREE.SphereGeometry(950, 32, 20);
-  const skyMat = new THREE.ShaderMaterial({
-    side: THREE.BackSide,
-    depthWrite: false,
-    fog: false,
-    uniforms: {
-      uSunDir: { value: sunDirection.clone() },
-      uZenithColor: { value: new THREE.Color('#4d7fa1') },
-      uHorizonColor: { value: new THREE.Color('#c8d8dc') },
-      uMistWarmColor: { value: new THREE.Color('#f0d8ab') },
-      uTime: timeUniform,
-    },
-    vertexShader: `
-      varying vec3 vWorldDir;
-      void main() {
-        vec4 wp = modelMatrix * vec4(position, 1.0);
-        vWorldDir = normalize(position);
-        gl_Position = projectionMatrix * viewMatrix * wp;
-      }
-    `,
-    fragmentShader: `
-      uniform vec3 uSunDir;
-      uniform vec3 uZenithColor;
-      uniform vec3 uHorizonColor;
-      uniform vec3 uMistWarmColor;
-      uniform float uTime;
-      varying vec3 vWorldDir;
-      void main() {
-        vec3 dir = normalize(vWorldDir);
-        float h = clamp(dir.y, 0.0, 1.0);
-        vec3 sky = mix(uHorizonColor, uZenithColor, pow(h, 0.52));
-        float sunAmt = max(0.0, dot(dir, normalize(uSunDir)));
-        sky += uMistWarmColor * pow(sunAmt, 5.0) * 0.34;
-        sky += vec3(1.0, 0.94, 0.8) * pow(sunAmt, 96.0) * 0.72;
-        // Soft highland morning cloud bands
-        float cloud = sin(dir.x * 7.0 + uTime * 0.015) * cos(dir.z * 5.0 - uTime * 0.01);
-        float cloudMask = smoothstep(0.08, 0.42, h) * (1.0 - smoothstep(0.45, 0.85, h));
-        sky = mix(sky, vec3(0.95, 0.96, 0.93), smoothstep(0.18, 0.78, cloud * 0.5 + 0.5) * cloudMask * 0.28);
-        gl_FragColor = vec4(sky, 1.0);
-      }
-    `,
-  });
-  const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+  // --- 1. VOLUMETRIC ATMOSPHERIC SKY DOME (Rayleigh/Mie, 3D FBM Clouds, Moon, Stars, Milky Way & Valley Mist) ---
+  const realisticSky = createRealisticSky(isSoftwareGl);
+  const skyMesh = realisticSky.skyMesh;
+  const _moonDirVec = new THREE.Vector3(-0.7, 0.5, 0.25).normalize();
+  const _ridgeHazeCol = new THREE.Color('#c8dce4');
+  const _ridgeBaseCol = new THREE.Color();
   group.add(skyMesh);
-  disposables.push(skyGeo, skyMat);
+  group.add(realisticSky.valleyMistGroup);
+  disposables.push(realisticSky);
 
   // --- 2. DISTANT PANORAMIC MOUNTAIN RING (seamless horizon fade, zero void edges) ---
   const distantGeo = new THREE.PlaneGeometry(1400, 1400, 88, 88);
@@ -146,8 +133,8 @@ export function createMunnarWorld(
     const x = dPos.getX(i);
     const z = dPos.getZ(i);
     const dist = Math.hypot(x, z - 220);
-    // Keep outer ring cleanly skirted below inner chunked terrain so ridges never poke through
-    const innerDrop = dist < 230 ? -12.0 : -5.0 * Math.max(0, 1 - (dist - 230) / 110);
+    // Keep outer skirt cleanly recessed below all inner chunked terrain (including the summit climb up to z=765)
+    const innerDrop = dist < 585 ? -10.5 : -10.5 * Math.max(0, 1 - (dist - 585) / 80);
     const h = groundHeightAt(x, z) + innerDrop;
     dPos.setY(i, h);
     const t = Math.min(1, Math.max(0, (h - 4) / 70));
@@ -177,6 +164,61 @@ export function createMunnarWorld(
   group.add(distantMesh);
   disposables.push(distantGeo, distantMat);
 
+  // --- 2b. LAYERED MISTY WESTERN GHATS DISTANT RIDGE SILHOUETTES ---
+  const ridgeRingEntries: Array<{ mat: THREE.MeshBasicMaterial; day: THREE.Color; night: THREE.Color }> = [];
+  const addRidgeRing = (
+    radius: number,
+    baseY: number,
+    amp: number,
+    freq: number,
+    phase: number,
+    colorHex: string,
+    nightHex: string,
+    opacity: number
+  ) => {
+    const segs = 72;
+    const hVerts: number[] = [];
+    const hIdx: number[] = [];
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const rx = Math.cos(a) * radius;
+      const rz = 220 + Math.sin(a) * radius;
+      const ridgeH =
+        baseY +
+        (Math.sin(a * freq + phase) * 0.5 + 0.5) * amp +
+        (Math.cos(a * (freq * 2.1) - phase * 1.4) * 0.5 + 0.5) * amp * 0.42;
+      hVerts.push(rx, baseY - 45, rz, rx, ridgeH, rz);
+      if (i < segs) {
+        const k = i * 2;
+        hIdx.push(k, k + 2, k + 1, k + 1, k + 2, k + 3);
+      }
+    }
+    const rGeo = new THREE.BufferGeometry();
+    rGeo.setAttribute('position', new THREE.Float32BufferAttribute(hVerts, 3));
+    rGeo.setIndex(hIdx);
+    const rMat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      side: THREE.DoubleSide,
+      transparent: opacity < 1,
+      opacity,
+      fog: true,
+      depthWrite: false,
+    });
+    const rMesh = new THREE.Mesh(rGeo, rMat);
+    rMesh.matrixAutoUpdate = false;
+    rMesh.updateMatrix();
+    rMesh.renderOrder = -2;
+    group.add(rMesh);
+    ridgeRingEntries.push({
+      mat: rMat,
+      day: new THREE.Color(colorHex),
+      night: new THREE.Color(nightHex),
+    });
+    disposables.push(rGeo, rMat);
+  };
+  addRidgeRing(605, 8, 62, 5, 0.4, '#466166', '#0c1522', 0.56);
+  addRidgeRing(745, 16, 86, 4, 1.9, '#627c84', '#101a2a', 0.36);
+
   // --- 3. WINDING TAR ROAD -> PARALLAX OCCLUSION MUD TRAIL RIBBON ---
   const roadNodes = getRoadNodes();
   // Matte weathered tar road (roughness map centered at 0.85, metalness 0, non-glowing lines)
@@ -196,44 +238,49 @@ export function createMunnarWorld(
   });
   disposables.push(tarMaterial);
 
-  // Matte Kerala soil / mud trail (roughness map centered at 0.90, metalness 0, zero waxy sheen — puddles are separate glossy overlays!)
+  // Kerala red laterite soil & mud trail (dry patches matte terracotta ~0.92, wet ruts/pools damp sheen via aWetness!)
   const mudMaterial = new THREE.MeshStandardMaterial({
     color: 0xffffff,
     map: textures.mudAlbedo,
     normalMap: textures.mudNormal,
-    normalScale: new THREE.Vector2(1.75, 1.75),
+    normalScale: new THREE.Vector2(1.2, 1.2),
     roughnessMap: textures.mudRoughness,
+    vertexColors: true,
     roughness: 1.0,
     metalness: 0.0,
-    envMapIntensity: 0.0,
+    envMapIntensity: 0.2,
     side: THREE.FrontSide,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -3,
   });
-  if (!isSoftwareGl) {
-    mudMaterial.onBeforeCompile = (shader) => {
-      shader.uniforms.uHeightMap = { value: textures.mudHeight };
-      shader.uniforms.uParallaxEnabled = parallaxUniform;
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-           varying vec3 vPomWorldPos;
-           varying vec2 vPomUv;`
-        )
-        .replace(
-          '#include <worldpos_vertex>',
-          `#include <worldpos_vertex>
-           vPomWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
-           vPomUv = uv;`
-        );
+  mudMaterial.onBeforeCompile = (shader) => {
+    shader.uniforms.uHeightMap = { value: textures.mudHeight };
+    shader.uniforms.uParallaxEnabled = parallaxUniform;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         attribute float aWetness;
+         varying float vWetness;
+         varying vec3 vPomWorldPos;
+         varying vec2 vPomUv;`
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+         vWetness = aWetness;
+         vPomWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+         vPomUv = uv;`
+      );
+    if (!isSoftwareGl) {
       shader.fragmentShader = shader.fragmentShader
         .replace(
           '#include <common>',
           `#include <common>
            uniform sampler2D uHeightMap;
            uniform float uParallaxEnabled;
+           varying float vWetness;
            varying vec3 vPomWorldPos;
            varying vec2 vPomUv;
            vec2 computePomUv(vec2 baseUv, vec3 viewDir) {
@@ -241,7 +288,7 @@ export function createMunnarWorld(
              float numLayers = 6.0;
              float layerDepth = 1.0 / numLayers;
              float currentDepth = 0.0;
-             vec2 p = viewDir.xz * 0.048;
+             vec2 p = viewDir.xz * 0.056;
              vec2 deltaUv = p / numLayers;
              vec2 uvC = baseUv;
              float h = 1.0 - texture2D(uHeightMap, uvC).r;
@@ -259,25 +306,50 @@ export function createMunnarWorld(
           '#include <map_fragment>',
           `vec3 pomView = normalize(cameraPosition - vPomWorldPos);
            vec2 pomUv = computePomUv(vPomUv, pomView);
-           float pomAo = mix(1.0, 0.58 + 0.42 * texture2D(uHeightMap, pomUv).r, uParallaxEnabled);
+           float pomAo = mix(1.0, 0.54 + 0.46 * texture2D(uHeightMap, pomUv).r, uParallaxEnabled);
            #ifdef USE_MAP
              vec4 sampledDiffuseColor = texture2D(map, pomUv);
              sampledDiffuseColor.rgb *= pomAo;
              diffuseColor *= sampledDiffuseColor;
-           #endif`
+           #endif
+           diffuseColor.rgb *= mix(1.0, 0.56, clamp(vWetness, 0.0, 1.0));`
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+           roughnessFactor = mix(roughnessFactor, 0.48, clamp(vWetness, 0.0, 1.0));`
         );
-    };
-  }
+    } else {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying float vWetness;`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+           diffuseColor.rgb *= mix(1.0, 0.58, clamp(vWetness, 0.0, 1.0));`
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+           roughnessFactor = mix(roughnessFactor, 0.50, clamp(vWetness, 0.0, 1.0));`
+        );
+    }
+  };
   disposables.push(mudMaterial);
 
-  // Build continuous road ribbon segments (tar up to TAR_END_S + overlap, mud from TAR_END_S onward)
+  // Build continuous road ribbon segments (high-res cross section on mud trail for real 3D ruts, ridge, potholes & gullies)
   const buildRoadRibbon = (sMin: number, sMax: number, isMud: boolean): THREE.Mesh => {
-    const step = 2.0;
+    const step = isMud ? (isSoftwareGl ? 2.2 : 1.6) : 2.0;
     const samples: number[] = [];
     for (let s = sMin; s <= sMax; s += step) samples.push(s);
-    const cols = 6;
+    const cols = isMud ? (isSoftwareGl ? 10 : 14) : 6;
     const positions: number[] = [];
     const uvs: number[] = [];
+    const colors: number[] = [];
+    const wetAttrs: number[] = [];
     const indices: number[] = [];
 
     for (let r = 0; r < samples.length; r++) {
@@ -285,17 +357,29 @@ export function createMunnarWorld(
       const n = sampleRoadByS(s);
       const rx = n.tz;
       const rz = -n.tx;
-      const w = n.halfWidth + (isMud ? 0.55 : 0.25);
+      const w = n.halfWidth + (isMud ? 0.62 : 0.25);
       for (let c = 0; c <= cols; c++) {
         const u = c / cols;
         const offset = (u - 0.5) * 2 * w;
         const wx = n.x + rx * offset;
         const wz = n.z + rz * offset;
-        // Keep smooth road crown cleanly above depressed bed with gentle outer lip
-        const edgeDip = Math.pow(Math.abs(u - 0.5) * 2, 6) * -0.03;
+        const edgeDip = Math.pow(Math.abs(u - 0.5) * 2, 6) * -0.04;
         const y = groundHeightAt(wx, wz) + (isMud ? 0.085 : 0.095) + edgeDip;
         positions.push(wx, y, wz);
-        uvs.push(u, s / (isMud ? 7.5 : 14.0));
+        uvs.push(u, s / (isMud ? 6.5 : 14.0));
+        if (isMud) {
+          const td = getTrailDetailAt(wx, wz);
+          const nVar = (noise2D(wx * 0.16, wz * 0.16) - 0.5) * 0.14;
+          const dryRidge = Math.min(1, td.ridgeHeight * 5.0);
+          const cr = Math.min(1.0, 0.98 + dryRidge * 0.08 + nVar);
+          const cg = Math.min(1.0, 0.88 + dryRidge * 0.06 + nVar * 0.7);
+          const cb = Math.min(1.0, 0.80 + nVar * 0.5);
+          colors.push(cr, cg, cb);
+          wetAttrs.push(td.wetness);
+        } else {
+          colors.push(1, 1, 1);
+          wetAttrs.push(0);
+        }
       }
     }
     const stride = cols + 1;
@@ -311,6 +395,10 @@ export function createMunnarWorld(
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    if (isMud) {
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+      geo.setAttribute('aWetness', new THREE.Float32BufferAttribute(wetAttrs, 1));
+    }
     geo.setIndex(indices);
     geo.computeVertexNormals();
     disposables.push(geo);
@@ -325,57 +413,108 @@ export function createMunnarWorld(
   group.add(buildRoadRibbon(-80, TAR_END_S + 2, false));
   group.add(buildRoadRibbon(TAR_END_S, 760, true));
 
-  // Glossy shallow rain puddles (ONLY puddles & streams are glossy on the ground!)
-  const puddleGeo = new THREE.CircleGeometry(1.0, 14);
+  // Glossy rain puddles on tar shoulders + turbid red-brown muddy water pools nestled in washed-out gullies/ruts!
+  // Feathered radial puddle alpha so mud pools blend smoothly into damp red earth (no sticker edge!)
+  const puddleAlphaCanvas = document.createElement('canvas');
+  puddleAlphaCanvas.width = 128;
+  puddleAlphaCanvas.height = 128;
+  const paCtx = puddleAlphaCanvas.getContext('2d')!;
+  const paGrad = paCtx.createRadialGradient(64, 64, 14, 64, 64, 62);
+  paGrad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+  paGrad.addColorStop(0.58, 'rgba(255,255,255,0.88)');
+  paGrad.addColorStop(0.82, 'rgba(255,255,255,0.36)');
+  paGrad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+  paCtx.fillStyle = paGrad;
+  paCtx.fillRect(0, 0, 128, 128);
+  const puddleAlphaTex = new THREE.CanvasTexture(puddleAlphaCanvas);
+  puddleAlphaTex.needsUpdate = true;
+  disposables.push(puddleAlphaTex);
+
+  const puddleGeo = new THREE.CircleGeometry(1.0, 16);
   puddleGeo.rotateX(-Math.PI / 2);
   const puddleMat = new THREE.MeshPhysicalMaterial({
-    color: 0x1e2c2e,
-    roughness: 0.03,
+    color: 0x4b2f1e,
+    alphaMap: puddleAlphaTex,
+    roughness: 0.22,
     metalness: 0.0,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.02,
-    envMapIntensity: 1.4,
+    clearcoat: 0.35,
+    clearcoatRoughness: 0.16,
+    envMapIntensity: 0.38,
     transparent: true,
-    opacity: 0.68,
+    opacity: 0.88,
     depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -5,
     polygonOffsetUnits: -8,
   });
-  const puddleMats: THREE.Matrix4[] = [];
+  const tarPuddleMat = new THREE.MeshPhysicalMaterial({
+    color: 0x202d30,
+    alphaMap: puddleAlphaTex,
+    roughness: 0.14,
+    metalness: 0.0,
+    clearcoat: 0.45,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 0.42,
+    transparent: true,
+    opacity: 0.62,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -5,
+    polygonOffsetUnits: -8,
+  });
+  const mudPoolMats: THREE.Matrix4[] = [];
+  const tarPuddleMats: THREE.Matrix4[] = [];
   const _pm = new THREE.Matrix4();
   const _pq = new THREE.Quaternion();
   const _pv = new THREE.Vector3();
   const _ps = new THREE.Vector3();
-  // Sparse roadside shoulder puddles on tar + frequent wheel-rut puddles along mud trail
-  for (let s = 28; s <= 710; s += 26) {
-    const isMudZone = s > TAR_END_S - 6;
+
+  // Tar road shoulder puddles
+  for (let s = 28; s <= TAR_END_S - 6; s += 30) {
     const seed = noise2D(s * 0.21, 3.3);
-    if (!isMudZone && seed < 0.56) continue;
-    if (isMudZone && seed < 0.28) continue;
+    if (seed < 0.56) continue;
     const rn = sampleRoadByS(s);
     const rx = rn.tz;
     const rz = -rn.tx;
-    const lat = (seed - 0.5) * rn.halfWidth * (isMudZone ? 1.15 : 1.05);
+    const lat = (seed - 0.5) * rn.halfWidth * 1.05;
     const px = rn.x + rx * lat;
     const pz = rn.z + rz * lat;
-    const py = groundHeightAt(px, pz) + (isMudZone ? 0.115 : 0.125);
+    const py = groundHeightAt(px, pz) + 0.125;
     _pq.setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.atan2(rn.tx, rn.tz));
     _pv.set(px, py, pz);
-    _ps.set(0.85 + seed * 1.15, 1, 1.55 + seed * 1.85);
+    _ps.set(0.85 + seed * 1.05, 1, 1.55 + seed * 1.65);
     _pm.compose(_pv, _pq, _ps);
-    puddleMats.push(_pm.clone());
+    tarPuddleMats.push(_pm.clone());
   }
-  if (puddleMats.length > 0) {
-    const puddleInst = new THREE.InstancedMesh(puddleGeo, puddleMat, puddleMats.length);
-    puddleMats.forEach((m, i) => puddleInst.setMatrixAt(i, m));
-    puddleInst.instanceMatrix.needsUpdate = true;
-    puddleInst.renderOrder = 2;
-    puddleInst.matrixAutoUpdate = false;
-    puddleInst.updateMatrix();
-    group.add(puddleInst);
+  // Exact physics-matched muddy water pools along red laterite track
+  for (const pool of getMudPools()) {
+    _pq.setFromAxisAngle(new THREE.Vector3(0, 1, 0), pool.yaw);
+    _pv.set(pool.x, pool.waterY + 0.015, pool.z);
+    _ps.set(pool.radiusX, 1, pool.radiusZ);
+    _pm.compose(_pv, _pq, _ps);
+    mudPoolMats.push(_pm.clone());
   }
-  disposables.push(puddleGeo, puddleMat);
+  let tarPuddleInst: THREE.InstancedMesh | null = null;
+  let mudPoolInst: THREE.InstancedMesh | null = null;
+  if (tarPuddleMats.length > 0) {
+    tarPuddleInst = new THREE.InstancedMesh(puddleGeo, tarPuddleMat, tarPuddleMats.length);
+    tarPuddleMats.forEach((m, i) => tarPuddleInst!.setMatrixAt(i, m));
+    tarPuddleInst.instanceMatrix.needsUpdate = true;
+    tarPuddleInst.renderOrder = 2;
+    tarPuddleInst.matrixAutoUpdate = false;
+    tarPuddleInst.updateMatrix();
+    group.add(tarPuddleInst);
+  }
+  if (mudPoolMats.length > 0) {
+    mudPoolInst = new THREE.InstancedMesh(puddleGeo, puddleMat, mudPoolMats.length);
+    mudPoolMats.forEach((m, i) => mudPoolInst!.setMatrixAt(i, m));
+    mudPoolInst.instanceMatrix.needsUpdate = true;
+    mudPoolInst.renderOrder = 2;
+    mudPoolInst.matrixAutoUpdate = false;
+    mudPoolInst.updateMatrix();
+    group.add(mudPoolInst);
+  }
+  disposables.push(puddleGeo, puddleMat, tarPuddleMat);
 
   // Road side stone guard posts & Kerala highway mile markers along tar section
   const postGeo = new THREE.BoxGeometry(0.24, 0.72, 0.24);
@@ -448,17 +587,24 @@ export function createMunnarWorld(
   group.add(signGroup);
   disposables.push(woodMat, signLegGeo, signBoardGeo, signBoardTex, signBoardMat);
 
-  // --- 4. STREAM WATER WITH DYNAMIC RIPPLES SHADER ---
+  // --- 4. STREAM WATER WITH DYNAMIC RIPPLES & LIVE SKY REFLECTION SHADER ---
   const waterMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     uniforms: {
       uTime: timeUniform,
       uSunDir: { value: sunDirection.clone() },
+      uMoonDir: { value: _moonDirVec.clone() },
+      uSkyZenith: { value: new THREE.Color('#3b72a6') },
+      uSkyHorizon: { value: new THREE.Color('#c8dce4') },
+      uSunColor: { value: new THREE.Color('#fff0cf') },
+      uMoonOpacity: { value: 0.0 },
+      uCloudCover: { value: 0.16 },
+      uNightFactor: { value: 0.0 },
       uRippleEnabled: waterRippleUniform,
       uRipples: { value: rippleArray },
-      uDeepColor: { value: new THREE.Color('#27545a') },
-      uShallowColor: { value: new THREE.Color('#5f8a82') },
+      uDeepColor: { value: new THREE.Color('#244647') },
+      uShallowColor: { value: new THREE.Color('#526e64') },
     },
     vertexShader: `
       varying vec3 vWorldPos;
@@ -473,6 +619,13 @@ export function createMunnarWorld(
     fragmentShader: `
       uniform float uTime;
       uniform vec3 uSunDir;
+      uniform vec3 uMoonDir;
+      uniform vec3 uSkyZenith;
+      uniform vec3 uSkyHorizon;
+      uniform vec3 uSunColor;
+      uniform float uMoonOpacity;
+      uniform float uCloudCover;
+      uniform float uNightFactor;
       uniform float uRippleEnabled;
       uniform vec4 uRipples[${MAX_RIPPLES}];
       uniform vec3 uDeepColor;
@@ -482,9 +635,9 @@ export function createMunnarWorld(
 
       void main() {
         vec2 wp = vWorldPos.xz;
-        // Flowing mountain stream ripples
-        float w1 = sin(wp.x * 1.6 + wp.y * 0.9 + uTime * 3.1) * 0.5;
-        float w2 = cos(wp.x * 2.4 - wp.y * 1.7 + uTime * 2.4) * 0.5;
+        // Gentle mountain stream ripples
+        float w1 = sin(wp.x * 1.4 + wp.y * 0.8 + uTime * 2.6) * 0.45 + sin(wp.x * 2.9 - wp.y * 2.1 + uTime * 1.9) * 0.2;
+        float w2 = cos(wp.x * 1.9 - wp.y * 1.3 + uTime * 2.1) * 0.45 + cos(wp.x * 0.9 + wp.y * 2.7 - uTime * 1.5) * 0.2;
         float rippleRing = 0.0;
         if (uRippleEnabled > 0.5) {
           for (int i = 0; i < ${MAX_RIPPLES}; i++) {
@@ -497,19 +650,35 @@ export function createMunnarWorld(
             }
           }
         }
-        vec3 n = normalize(vec3((w1 + rippleRing * 1.8) * 0.14, 1.0, (w2 + rippleRing * 1.8) * 0.14));
+        vec3 n = normalize(vec3((w1 + rippleRing * 1.8) * 0.11, 1.0, (w2 + rippleRing * 1.8) * 0.11));
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
-        float fresnel = pow(1.0 - max(0.0, dot(viewDir, n)), 3.2);
-        vec3 halfVec = normalize(normalize(uSunDir) + viewDir);
-        float spec = pow(max(0.0, dot(n, halfVec)), 80.0);
+        float ndv = max(0.0, dot(viewDir, n));
+        float fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 4.0);
 
-        float edgeFade = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.78, vUv.y);
-        vec3 col = mix(uShallowColor, uDeepColor, edgeFade * 0.7);
-        col = mix(col, vec3(0.76, 0.85, 0.84), fresnel * 0.58);
-        col += vec3(1.0, 0.93, 0.76) * spec * 1.15;
-        float foam = smoothstep(0.65, 1.0, abs(rippleRing) * 0.9 + (1.0 - edgeFade) * 0.85);
-        col = mix(col, vec3(0.92, 0.95, 0.94), foam * 0.45);
-        gl_FragColor = vec4(col, edgeFade * (0.58 + fresnel * 0.32));
+        // Live reflected sky gradient (captures blue sky, golden sunset, storm overcast & night)
+        vec3 reflDir = reflect(-viewDir, n);
+        float reflH = clamp(reflDir.y, 0.0, 1.0);
+        vec3 reflSky = mix(uSkyHorizon, uSkyZenith, pow(reflH, 0.65));
+        float cloudMod = sin(reflDir.x * 6.0 + uTime * 0.08) * cos(reflDir.z * 5.0 - uTime * 0.05) * 0.08 * (1.0 - uCloudCover * 0.4);
+        reflSky *= 1.0 + cloudMod;
+
+        // Crisp sun & moonlight water glints
+        vec3 sunDir = normalize(uSunDir);
+        vec3 halfSun = normalize(sunDir + viewDir);
+        float sunVis = smoothstep(-0.08, 0.14, sunDir.y) * (1.0 - uCloudCover * 0.78);
+        float sunSpec = pow(max(0.0, dot(n, halfSun)), 96.0) * sunVis;
+        vec3 halfMoon = normalize(normalize(uMoonDir) + viewDir);
+        float moonSpec = pow(max(0.0, dot(n, halfMoon)), 84.0) * uMoonOpacity;
+
+        float edgeFade = smoothstep(0.0, 0.30, vUv.y) * smoothstep(1.0, 0.70, vUv.y);
+        float darkWater = mix(1.0, 0.34, uNightFactor);
+        vec3 col = mix(uShallowColor, uDeepColor, edgeFade * 0.78) * darkWater;
+        col = mix(col, reflSky, clamp(fresnel * 0.78, 0.06, 0.82));
+        col += uSunColor * sunSpec * 0.95;
+        col += vec3(0.76, 0.86, 1.0) * moonSpec * 0.62;
+        float foam = smoothstep(0.75, 1.0, abs(rippleRing) * 0.8 + (1.0 - edgeFade) * 0.42);
+        col = mix(col, mix(vec3(0.84, 0.89, 0.87), vec3(0.28, 0.34, 0.42), uNightFactor), foam * 0.22);
+        gl_FragColor = vec4(col, edgeFade * (0.58 + fresnel * 0.26));
       }
     `,
   });
@@ -561,6 +730,7 @@ export function createMunnarWorld(
     uniforms: {
       uTime: timeUniform,
       uColor: { value: new THREE.Color('#ffe0a3') },
+      uIntensity: { value: 1.0 },
     },
     vertexShader: `
       varying vec2 vUv;
@@ -572,12 +742,13 @@ export function createMunnarWorld(
     fragmentShader: `
       uniform float uTime;
       uniform vec3 uColor;
+      uniform float uIntensity;
       varying vec2 vUv;
       void main() {
         float xFade = pow(sin(vUv.x * 3.14159), 2.2);
         float yFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.15, vUv.y);
         float shimmer = 0.78 + 0.22 * sin(uTime * 0.4 + vUv.x * 8.0);
-        float alpha = xFade * yFade * 0.026 * shimmer;
+        float alpha = xFade * yFade * 0.032 * shimmer * uIntensity;
         gl_FragColor = vec4(uColor, alpha);
       }
     `,
@@ -753,18 +924,157 @@ export function createMunnarWorld(
   const roadsideBushGeo = buildLeafCardClusterGeo(12, 0.56, 1.15, 1.25, 1.95);
   const roadsideBushMat = sholaCanopyMat;
 
-  // Weathered Kerala Granite Boulders & Roadside Cobbles (matte PBR stone ~0.94, metalness 0)
-  const rockGeo = new THREE.DodecahedronGeometry(1.0, 1);
-  const rockMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.rockAlbedo,
-    normalMap: textures.rockNormal,
-    normalScale: new THREE.Vector2(1.15, 1.15),
-    roughnessMap: textures.rockRoughness,
+  // Areca Nut Palm (slender ringed trunk + lush drooping feathery arched Kerala palm crown!)
+  const arecaTrunkGeo = new THREE.CylinderGeometry(0.085, 0.14, 6.8, 6);
+  arecaTrunkGeo.translate(0, 3.4, 0);
+  const arecaTrunkMat = new THREE.MeshStandardMaterial({
+    color: 0x8b8672,
+    map: textures.barkAlbedo,
+    normalMap: textures.barkNormal,
+    roughnessMap: textures.barkRoughness,
     roughness: 1.0,
     metalness: 0.0,
     envMapIntensity: 0.0,
   });
+  const arecaCrownGeo = buildArecaCrownGeo();
+  const arecaCrownMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.fernAlbedo,
+    alphaTest: 0.3,
+    side: THREE.DoubleSide,
+    roughness: 0.78,
+    metalness: 0.0,
+    envMapIntensity: 0.0,
+  });
+  addTranslucencyShader(arecaCrownMat, 0.28);
+
+  // Feathery Tropical Ferns (crossed alpha-cut fern rosettes along cuttings, rocks & streams)
+  const fernGeo = buildFernRosetteGeo();
+  const fernMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.fernAlbedo,
+    alphaTest: 0.3,
+    side: THREE.DoubleSide,
+    roughness: 0.8,
+    metalness: 0.0,
+    envMapIntensity: 0.0,
+  });
+  addTranslucencyShader(fernMat, 0.26);
+
+  // Organic low rounded Red Laterite Soil Cutting Banks + Draped Roots + Gnarly Fallen Branches
+  const cuttingBankGeo = new THREE.SphereGeometry(1.0, 12, 8);
+  const cbPos = cuttingBankGeo.attributes.position;
+  for (let i = 0; i < cbPos.count; i++) {
+    let bx = cbPos.getX(i);
+    let by = cbPos.getY(i);
+    let bz = cbPos.getZ(i);
+    const rough = (noise2D(bz * 1.6 + 2.3, bx * 1.9 - 1.1) - 0.5) * 0.24;
+    // Wide, low earthen mound flattened underneath and gently sloped toward the road
+    bx = bx * 1.45 + rough * 0.5;
+    by = by > 0 ? by * 0.95 + rough * 0.22 : by * 0.35;
+    bz = bz * 3.8 + rough * 0.4;
+    cbPos.setXYZ(i, bx, by, bz);
+  }
+  cuttingBankGeo.computeVertexNormals();
+  const cuttingBankMat = new THREE.MeshStandardMaterial({
+    color: 0x8d583a,
+    map: textures.mudAlbedo,
+    normalMap: textures.mudNormal,
+    normalScale: new THREE.Vector2(1.05, 1.05),
+    roughnessMap: textures.mudRoughness,
+    roughness: 1.0,
+    metalness: 0.0,
+    envMapIntensity: 0.0,
+  });
+  const rootGeo = buildExposedRootGeo();
+  const branchCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-0.95, 0.02, -0.18),
+    new THREE.Vector3(-0.25, 0.05, 0.06),
+    new THREE.Vector3(0.4, 0.03, -0.05),
+    new THREE.Vector3(1.05, 0.0, 0.22),
+  ]);
+  const branchGeo = new THREE.TubeGeometry(branchCurve, 6, 0.052, 5, false);
+
+  // Three distinct sculpted Western Ghats granite boulder shapes (flat slab, angular block, rounded embedded boulder)
+  const rockGeo = buildBoulderGeo(0);
+  const rockGeoAngular = buildBoulderGeo(1);
+  const rockGeoRounded = buildBoulderGeo(2);
+  const pebbleGeo = new THREE.DodecahedronGeometry(1.0, 0);
+
+  const rockMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    map: textures.rockAlbedo,
+    normalMap: textures.rockNormal,
+    normalScale: new THREE.Vector2(1.45, 1.45),
+    roughnessMap: textures.rockRoughness,
+    roughness: 1.0,
+    metalness: 0.0,
+    envMapIntensity: 0.08,
+  });
+  // Blend velvet monsoon moss onto upward-facing rock surfaces + subtle POM on GPU
+  rockMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uRockHeight = { value: textures.rockHeight };
+    shader.uniforms.uParallaxEnabled = parallaxUniform;
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         varying vec3 vRockWorldNormal;
+         varying vec3 vRockWorldPos;
+         varying vec2 vRockUv;`
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+         vec3 localN = normalize(objectNormal);
+         #ifdef USE_INSTANCING
+           vRockWorldNormal = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * localN);
+           vRockWorldPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+         #else
+           vRockWorldNormal = normalize(mat3(modelMatrix) * localN);
+           vRockWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+         #endif
+         vRockUv = uv;`
+      );
+    if (!isSoftwareGl) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform sampler2D uRockHeight;
+           uniform float uParallaxEnabled;
+           varying vec3 vRockWorldNormal;
+           varying vec3 vRockWorldPos;
+           varying vec2 vRockUv;`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `vec3 rView = normalize(cameraPosition - vRockWorldPos);
+           float rH = texture2D(uRockHeight, vRockUv).r;
+           vec2 rUv = mix(vRockUv, vRockUv - rView.xz * (1.0 - rH) * 0.028, uParallaxEnabled);
+           #ifdef USE_MAP
+             vec4 sampledDiffuseColor = texture2D(map, rUv);
+             sampledDiffuseColor.rgb *= mix(1.0, 0.72 + 0.28 * rH, uParallaxEnabled);
+             diffuseColor *= sampledDiffuseColor;
+           #endif
+           float mossCap = smoothstep(0.46, 0.88, vRockWorldNormal.y + (rH - 0.5) * 0.28);
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.28, 0.09), mossCap * 0.55);`
+        );
+    } else {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vRockWorldNormal;`
+        )
+        .replace(
+          '#include <map_fragment>',
+          `#include <map_fragment>
+           float mossCap = smoothstep(0.48, 0.88, vRockWorldNormal.y);
+           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.16, 0.28, 0.09), mossCap * 0.52);`
+        );
+    }
+  };
 
   // Soft ground ambient-occlusion / contact shadow discs under tree trunks & boulders
   const groundAoGeo = new THREE.PlaneGeometry(1.0, 1.0);
@@ -779,10 +1089,97 @@ export function createMunnarWorld(
     polygonOffsetUnits: -2,
   });
 
+  // --- 6b. DETERMINISTIC TRAIL BOULDERS (EXACT 1:1 WITH sampleBoulderLiftAt PHYSICS!) ---
+  const bMats0: THREE.Matrix4[] = [];
+  const bMats1: THREE.Matrix4[] = [];
+  const bMats2: THREE.Matrix4[] = [];
+  const bAoMats: THREE.Matrix4[] = [];
+  const summitParkingForRocks = getSummitLayout().parking;
+  for (const b of getTrailBoulders()) {
+    // Keep summit parking pad & tea shop front clear of blocking boulders
+    if (Math.hypot(b.x - summitParkingForRocks.x, b.z - summitParkingForRocks.z) < 13.5) continue;
+    const gy = groundHeightAt(b.x, b.z);
+    _q.setFromAxisAngle(_yAxis, b.yaw);
+    // Embed bottom slightly beneath ground so zero floating cracks even on steep slopes
+    _v.set(b.x, gy - b.height * 0.28, b.z);
+    _sc.set(b.radiusX * 1.02, b.height * 1.32, b.radiusZ * 1.02);
+    _m.compose(_v, _q, _sc);
+    if (b.variant === 0) bMats0.push(_m.clone());
+    else if (b.variant === 1) bMats1.push(_m.clone());
+    else bMats2.push(_m.clone());
+
+    _v.set(b.x, gy + 0.09, b.z);
+    _sc.set(b.radiusX * 2.5, 1, b.radiusZ * 2.5);
+    _m.compose(_v, _q, _sc);
+    bAoMats.push(_m.clone());
+  }
+  const addStaticInst = (geo: THREE.BufferGeometry, mat: THREE.Material, mats: THREE.Matrix4[], castShadow: boolean, renderOrder = 0) => {
+    if (mats.length === 0) return;
+    const im = new THREE.InstancedMesh(geo, mat, mats.length);
+    for (let i = 0; i < mats.length; i++) im.setMatrixAt(i, mats[i]);
+    im.instanceMatrix.needsUpdate = true;
+    im.castShadow = castShadow;
+    im.receiveShadow = true;
+    im.matrixAutoUpdate = false;
+    im.updateMatrix();
+    im.computeBoundingSphere();
+    if (renderOrder !== 0) im.renderOrder = renderOrder;
+    group.add(im);
+  };
+  addStaticInst(rockGeo, rockMat, bMats0, !isSoftwareGl);
+  addStaticInst(rockGeoAngular, rockMat, bMats1, !isSoftwareGl);
+  addStaticInst(rockGeoRounded, rockMat, bMats2, !isSoftwareGl);
+  addStaticInst(groundAoGeo, groundAoMat, bAoMats, false, 1);
+
+  // --- 6c. PERSISTENT TYRE TRACK RING BUFFER (stamps lasting chevron ruts behind vehicle) ---
+  const MAX_TRACKS = isSoftwareGl ? 600 : 1600;
+  const trackGeo = new THREE.PlaneGeometry(0.46, 0.72);
+  trackGeo.rotateX(-Math.PI / 2);
+  const trackMat = new THREE.MeshBasicMaterial({
+    map: textures.tyreTrackAlbedo,
+    transparent: true,
+    opacity: 0.72,
+    depthWrite: false,
+    polygonOffset: true,
+    polygonOffsetFactor: -4,
+    polygonOffsetUnits: -6,
+  });
+  const trackMesh = new THREE.InstancedMesh(trackGeo, trackMat, MAX_TRACKS);
+  trackMesh.count = 0;
+  trackMesh.frustumCulled = false;
+  trackMesh.renderOrder = 3;
+  group.add(trackMesh);
+  let trackCursor = 0;
+  let trackCount = 0;
+  const _tColor = new THREE.Color();
+
+  const stampTyreTrack = (x: number, y: number, z: number, heading: number, wetness: number) => {
+    _q.setFromAxisAngle(_yAxis, heading);
+    const ty = groundHeightAt(x, z) + 0.108;
+    _v.set(x, Math.max(ty, y + 0.025), z);
+    _sc.set(1, 1, 1.0 + wetness * 0.25);
+    _m.compose(_v, _q, _sc);
+    trackMesh.setMatrixAt(trackCursor, _m);
+    const shade = 0.78 - wetness * 0.34;
+    _tColor.setRGB(shade * 1.15, shade * 0.85, shade * 0.72);
+    trackMesh.setColorAt(trackCursor, _tColor);
+    trackMesh.instanceMatrix.needsUpdate = true;
+    if (trackMesh.instanceColor) trackMesh.instanceColor.needsUpdate = true;
+    trackCursor = (trackCursor + 1) % MAX_TRACKS;
+    if (trackCount < MAX_TRACKS) {
+      trackCount++;
+      trackMesh.count = trackCount;
+    }
+  };
+
   disposables.push(
     teaGeo, teaLeafCardsGeo, teaMat, bananaStemGeo, bananaStemMat, bananaFrondGeo, bananaFrondMat,
+    arecaTrunkGeo, arecaTrunkMat, arecaCrownGeo, arecaCrownMat, fernGeo, fernMat,
+    cuttingBankGeo, cuttingBankMat, rootGeo, branchGeo,
     sholaTrunkGeo, sholaTrunkMat, sholaCanopyGeo, sholaCanopyMat, sholaCanopyAltMat,
-    grassTuftGeo, grassTuftMat, roadsideBushGeo, rockGeo, rockMat, groundAoGeo, groundAoMat
+    grassTuftGeo, grassTuftMat, roadsideBushGeo,
+    rockGeo, rockGeoAngular, rockGeoRounded, pebbleGeo, rockMat,
+    groundAoGeo, groundAoMat, trackGeo, trackMat
   );
 
   // --- 7. CHUNK STREAMING MANAGER (64m x 64m chunks around vehicle, preset-scaled density) ---
@@ -795,6 +1192,8 @@ export function createMunnarWorld(
     const cGroup = new THREE.Group();
     const geos: THREE.BufferGeometry[] = [];
     const instancedMeshes: THREE.InstancedMesh[] = [];
+    const microMeshes: THREE.InstancedMesh[] = [];
+    const midMeshes: THREE.InstancedMesh[] = [];
     const x0 = cx * CHUNK_SIZE;
     const z0 = cz * CHUNK_SIZE;
 
@@ -843,7 +1242,14 @@ export function createMunnarWorld(
     }
     tGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     tGeo.computeVertexNormals();
+    tGeo.computeBoundingSphere();
     geos.push(tGeo);
+
+    const chunkSphere = tGeo.boundingSphere
+      ? tGeo.boundingSphere.clone()
+      : new THREE.Sphere(new THREE.Vector3(x0 + CHUNK_SIZE * 0.5, 0, z0 + CHUNK_SIZE * 0.5), CHUNK_SIZE * 0.8);
+    // Pad generously upward/outward for tall shola canopies & areca crowns so zero edge popping ever happens
+    chunkSphere.radius += 22;
 
     const tMesh = new THREE.Mesh(tGeo, terrainMat);
     tMesh.receiveShadow = true;
@@ -856,6 +1262,8 @@ export function createMunnarWorld(
     const teaColors: THREE.Color[] = [];
     const bananaMatrices: THREE.Matrix4[] = [];
     const bananaColors: THREE.Color[] = [];
+    const arecaMatrices: THREE.Matrix4[] = [];
+    const arecaColors: THREE.Color[] = [];
     const sholaTrunkMats: THREE.Matrix4[] = [];
     const sholaMatricesA: THREE.Matrix4[] = [];
     const sholaColorsA: THREE.Color[] = [];
@@ -863,6 +1271,12 @@ export function createMunnarWorld(
     const sholaColorsB: THREE.Color[] = [];
     const rockMatrices: THREE.Matrix4[] = [];
     const stoneMatrices: THREE.Matrix4[] = [];
+    const gravelMatrices: THREE.Matrix4[] = [];
+    const cuttingMatrices: THREE.Matrix4[] = [];
+    const rootMatrices: THREE.Matrix4[] = [];
+    const branchMatrices: THREE.Matrix4[] = [];
+    const fernMatrices: THREE.Matrix4[] = [];
+    const fernColors: THREE.Color[] = [];
     const grassTuftMatrices: THREE.Matrix4[] = [];
     const grassTuftColors: THREE.Color[] = [];
     const bushMatricesA: THREE.Matrix4[] = [];
@@ -880,8 +1294,8 @@ export function createMunnarWorld(
 
         const road = getRoadInfo(jx, jz);
         if (road.surface === 'stream') continue;
-        // Keep road & shoulders completely clear of trees/bushes
-        if (road.distance < road.halfWidth + 2.4) continue;
+        // Keep road & narrow trail bed clear of tree trunks
+        if (road.distance < road.halfWidth + 2.0) continue;
 
         const wy = groundHeightAt(jx, jz);
         const biome = getBiomeAt(jx, jz);
@@ -909,7 +1323,7 @@ export function createMunnarWorld(
           aoMatrices.push(_m.clone());
         };
 
-        if (biome === 'tea' && road.distance > road.halfWidth + 2.6) {
+        if (biome === 'tea' && road.distance > road.halfWidth + 2.5) {
           const rowWave = Math.sin(wy * 1.45 + jx * 0.08);
           if (rowWave > -0.62) {
             _v.set(jx, wy + 0.06, jz);
@@ -928,13 +1342,31 @@ export function createMunnarWorld(
             );
           }
         } else if (biome === 'banana') {
-          if (road.distance < road.halfWidth + 22 && pick > 0.15) {
+          if (road.distance < road.halfWidth + 24 && pick > 0.58) {
+            // Iconic slender Kerala areca nut palms rising cleanly above banana estates & red soil cuts
+            _v.set(jx, wy - 0.14, jz);
+            _sc.set(scale * 0.95, scale * (0.86 + pick * 0.45), scale * 0.95);
+            _m.compose(_v, _q, _sc);
+            arecaMatrices.push(_m.clone());
+            arecaColors.push(new THREE.Color().setHSL(0.26 + (pick - 0.5) * 0.04, 0.36, 0.72 + pick * 0.22));
+            _v.set(jx, wy + 0.05, jz);
+            _sc.set(2.4 * scale, 1, 2.4 * scale);
+            _m.compose(_v, _q, _sc);
+            aoMatrices.push(_m.clone());
+          } else if (road.distance < road.halfWidth + 20 && pick > 0.16) {
             _v.set(jx, wy - 0.08, jz);
-            _sc.set(scale * 1.08, scale * (0.9 + pick * 0.32), scale * 1.08);
+            _sc.set(scale * 1.12, scale * (0.92 + pick * 0.35), scale * 1.12);
             _m.compose(_v, _q, _sc);
             bananaMatrices.push(_m.clone());
             bananaColors.push(new THREE.Color().setHSL(0.24 + (pick - 0.5) * 0.04, 0.34, 0.76 + pick * 0.22));
-          } else if (pick > 0.58) {
+          } else if (road.distance > road.halfWidth + 16 && pick < 0.16 && Math.sin(wy * 1.3) > 0.0) {
+            // Distant hillside tea slope terraces visible above the banana valley track
+            _v.set(jx, wy + 0.05, jz);
+            _sc.set(scale * 1.5, scale * 0.88, scale * 1.2);
+            _m.compose(_v, _q, _sc);
+            teaMatrices.push(_m.clone());
+            teaColors.push(new THREE.Color().setHSL(0.25, 0.32, 0.74));
+          } else if (pick > 0.52) {
             pushShola(
               wy - 0.2,
               scale * 1.08,
@@ -955,12 +1387,12 @@ export function createMunnarWorld(
           );
         }
 
-        // Occasional mossy granite rocks along banks and stream edges + soft ground AO
-        if (pick > 0.89 && road.distance > road.halfWidth + 1.8) {
-          const rsx = 0.6 + pick * 0.72;
-          const rsz = 0.55 + pick * 0.62;
-          _v.set(jx, wy + 0.1, jz);
-          _sc.set(rsx, 0.35 + pick * 0.42, rsz);
+        // Occasional mossy granite rock outcrops along hillside slopes + soft ground AO
+        if (pick > 0.86 && road.distance > road.halfWidth + 1.8) {
+          const rsx = 0.65 + pick * 0.85;
+          const rsz = 0.58 + pick * 0.74;
+          _v.set(jx, wy + 0.06, jz);
+          _sc.set(rsx, 0.45 + pick * 0.58, rsz);
           _m.compose(_v, _q, _sc);
           rockMatrices.push(_m.clone());
 
@@ -972,20 +1404,41 @@ export function createMunnarWorld(
       }
     }
 
-    // Denser natural roadside grass tufts, leafy mixed bushes & scattered roadside stones/cobbles
+    // Dense roadside detail: red soil cuttings, exposed roots, mossy rock faces, ferns, tall grass, fallen branches & gravel
     const zMin = z0;
     const zMax = z0 + CHUNK_SIZE;
     const sStep = isSoftwareGl ? 2.4 : currentPreset === 'low' ? 2.2 : currentPreset === 'medium' ? 1.65 : 1.25;
     for (let s = -40; s <= 740; s += sStep) {
       const rn = sampleRoadByS(s);
-      if (rn.x < x0 - 8 || rn.x > x0 + CHUNK_SIZE + 8 || rn.z < zMin - 8 || rn.z > zMax + 8) {
+      if (rn.x < x0 - 9 || rn.x > x0 + CHUNK_SIZE + 9 || rn.z < zMin - 9 || rn.z > zMax + 9) {
         continue;
       }
       const rx = rn.tz;
       const rz = -rn.tx;
+      const rYaw = Math.atan2(rn.tx, rn.tz);
+
+      // Loose gravel & pebbles scattered on mud track (centre ridge, shoulders, dry patches & stream beds)
+      if (rn.mudFactor > 0.28) {
+        const gCount = isSoftwareGl ? 2 : currentPreset === 'high' ? 5 : 3;
+        for (let gi = 0; gi < gCount; gi++) {
+          const gSeed = noise2D(s * 1.13 + gi * 17.3, gi * 7.7);
+          const latChoice = gi % 3 === 0 ? (gSeed - 0.5) * 0.8 : (gSeed > 0.5 ? 1 : -1) * (rn.halfWidth * (0.6 + gSeed * 0.45));
+          const px = rn.x + rx * latChoice;
+          const pz = rn.z + rz * latChoice;
+          if (px < x0 || px >= x0 + CHUNK_SIZE || pz < z0 || pz >= z0 + CHUNK_SIZE) continue;
+          const py = groundHeightAt(px, pz) + 0.088;
+          const gs = 0.045 + gSeed * 0.085;
+          _q.setFromAxisAngle(_yAxis, gSeed * Math.PI * 2);
+          _v.set(px, py + gs * 0.2, pz);
+          _sc.set(gs * (1 + gSeed * 0.6), gs * 0.55, gs * (0.8 + (1 - gSeed) * 0.6));
+          _m.compose(_v, _q, _sc);
+          gravelMatrices.push(_m.clone());
+        }
+      }
+
       for (const side of [-1, 1]) {
         const seedVal = noise2D(s * 0.37 + side * 13, side * 5.7);
-        const edgeDist = rn.halfWidth + 0.24 + seedVal * 2.05;
+        const edgeDist = rn.halfWidth + 0.24 + seedVal * 1.95;
         const px = rn.x + rx * side * edgeDist;
         const pz = rn.z + rz * side * edgeDist;
         if (px < x0 || px >= x0 + CHUNK_SIZE || pz < z0 || pz >= z0 + CHUNK_SIZE) continue;
@@ -995,36 +1448,96 @@ export function createMunnarWorld(
         _q.setFromAxisAngle(_yAxis, seedVal * Math.PI * 2);
 
         // Tall grassy clump along shoulder
-        const gScale = 0.85 + seedVal * 0.78;
+        const gScale = 0.85 + seedVal * 0.82;
         _v.set(px, py - 0.06, pz);
-        _sc.set(gScale * 1.28, gScale * (0.85 + seedVal * 0.52), gScale * 1.28);
+        _sc.set(gScale * 1.3, gScale * (0.9 + seedVal * 0.55), gScale * 1.3);
         _m.compose(_v, _q, _sc);
         grassTuftMatrices.push(_m.clone());
-        grassTuftColors.push(new THREE.Color().setHSL(0.22 + (seedVal - 0.5) * 0.06, 0.22 + seedVal * 0.14, 0.78 + seedVal * 0.18));
+        grassTuftColors.push(new THREE.Color().setHSL(0.22 + (seedVal - 0.5) * 0.06, 0.24 + seedVal * 0.14, 0.78 + seedVal * 0.18));
+
+        // Feathery tropical ferns framing the Kerala mud track cuttings & damp stream edges
+        if (rn.mudFactor > 0.2 && seedVal > 0.3) {
+          const fDist = rn.halfWidth + 0.52 + seedVal * 1.5;
+          const fx = rn.x + rx * side * fDist;
+          const fz = rn.z + rz * side * fDist;
+          if (fx >= x0 && fx < x0 + CHUNK_SIZE && fz >= z0 && fz < z0 + CHUNK_SIZE) {
+            const fy = groundHeightAt(fx, fz);
+            const fs = 0.72 + seedVal * 0.72;
+            _q.setFromAxisAngle(_yAxis, seedVal * Math.PI * 2 + 0.6);
+            _v.set(fx, fy - 0.05, fz);
+            _sc.set(fs * 1.15, fs * 1.0, fs * 1.15);
+            _m.compose(_v, _q, _sc);
+            fernMatrices.push(_m.clone());
+            fernColors.push(new THREE.Color().setHSL(0.25 + (seedVal - 0.5) * 0.04, 0.34, 0.74 + seedVal * 0.2));
+          }
+        }
+
+        // Organic red laterite soil embankments + draped roots ONLY on genuine uphill hill cuts
+        if (rn.mudFactor > 0.5 && Math.abs((s % 8) - 0) < sStep) {
+          const cDist = rn.halfWidth + 2.35;
+          const cxPos = rn.x + rx * side * cDist;
+          const czPos = rn.z + rz * side * cDist;
+          const hillDiff = groundHeightAt(cxPos + rx * side * 3.0, czPos + rz * side * 3.0) - rn.y;
+          if (
+            cxPos >= x0 && cxPos < x0 + CHUNK_SIZE && czPos >= z0 && czPos < z0 + CHUNK_SIZE &&
+            hillDiff > 0.55
+          ) {
+            const cy = groundHeightAt(cxPos, czPos);
+            _q.setFromAxisAngle(_yAxis, rYaw + (side > 0 ? Math.PI : 0));
+            _v.set(cxPos, cy + 0.16, czPos);
+            _sc.set(0.88 + seedVal * 0.36, 0.72 + Math.min(0.85, hillDiff * 0.35), 0.9 + seedVal * 0.32);
+            _m.compose(_v, _q, _sc);
+            cuttingMatrices.push(_m.clone());
+
+            // Draped tree roots hugging the earthen slope
+            if (seedVal > 0.42) {
+              _v.set(cxPos - rx * side * 0.72, cy + 0.32, czPos - rz * side * 0.72);
+              _sc.set(0.85 + seedVal * 0.25, 0.75 + seedVal * 0.25, 0.95);
+              _m.compose(_v, _q, _sc);
+              rootMatrices.push(_m.clone());
+            }
+          }
+        }
+
+        // Fallen gnarly branches pressed flush along mud trail shoulders
+        const brSeed = noise2D(s * 0.53 - side * 19, side * 9.1);
+        if (rn.mudFactor > 0.38 && brSeed > 0.80) {
+          const bDist = rn.halfWidth + 0.08 + (brSeed - 0.80) * 4.5;
+          const bx = rn.x + rx * side * bDist;
+          const bz = rn.z + rz * side * bDist;
+          if (bx >= x0 && bx < x0 + CHUNK_SIZE && bz >= z0 && bz < z0 + CHUNK_SIZE) {
+            const by = groundHeightAt(bx, bz) + 0.025;
+            _q.setFromAxisAngle(_yAxis, brSeed * Math.PI * 2);
+            _v.set(bx, by, bz);
+            _sc.set(0.7 + (brSeed - 0.78) * 2.2, 0.85, 0.85);
+            _m.compose(_v, _q, _sc);
+            branchMatrices.push(_m.clone());
+          }
+        }
 
         // Scattered roadside stones & cobbles along verges and mud banks
         const rSeed = noise2D(s * 0.83 + side * 21, side * 3.1);
-        if (rSeed > 0.56) {
-          const rDist = rn.halfWidth + 0.32 + (rSeed - 0.5) * 2.1;
+        if (rSeed > 0.50) {
+          const rDist = rn.halfWidth + 0.32 + (rSeed - 0.5) * 2.0;
           const stx = rn.x + rx * side * rDist;
           const stz = rn.z + rz * side * rDist;
           if (stx >= x0 && stx < x0 + CHUNK_SIZE && stz >= z0 && stz < z0 + CHUNK_SIZE) {
             const sty = groundHeightAt(stx, stz);
-            const sx = 0.16 + rSeed * 0.34;
-            const sy = 0.09 + rSeed * 0.16;
-            const sz = 0.14 + (1 - rSeed * 0.4) * 0.32;
+            const sx = 0.18 + rSeed * 0.34;
+            const sy = 0.10 + rSeed * 0.18;
+            const sz = 0.16 + (1 - rSeed * 0.4) * 0.32;
             _q.setFromAxisAngle(_yAxis, rSeed * Math.PI * 2);
-            _v.set(stx, sty + sy * 0.28, stz);
+            _v.set(stx, sty + sy * 0.25, stz);
             _sc.set(sx, sy, sz);
             _m.compose(_v, _q, _sc);
             stoneMatrices.push(_m.clone());
           }
         }
 
-        // Intermittent leafy roadside shrub / bush further back on verge (mixed leaf card textures!)
+        // Intermittent leafy roadside shrub / bush further back on verge
         const bSeed = noise2D(s * 0.61 - side * 7, side * 11.3);
         if (bSeed > 0.38) {
-          const bDist = rn.halfWidth + 1.3 + bSeed * 1.7;
+          const bDist = rn.halfWidth + 1.45 + bSeed * 1.8;
           const bx = rn.x + rx * side * bDist;
           const bz = rn.z + rz * side * bDist;
           if (bx >= x0 && bx < x0 + CHUNK_SIZE && bz >= z0 && bz < z0 + CHUNK_SIZE) {
@@ -1053,7 +1566,8 @@ export function createMunnarWorld(
       mats: THREE.Matrix4[],
       cols?: THREE.Color[],
       castShadow = false,
-      receiveShadow = true
+      receiveShadow = true,
+      tier: 'hero' | 'mid' | 'micro' = 'hero'
     ) => {
       if (mats.length === 0) return;
       const im = new THREE.InstancedMesh(geo, mat, mats.length);
@@ -1070,30 +1584,48 @@ export function createMunnarWorld(
       im.updateMatrix();
       im.computeBoundingSphere();
       instancedMeshes.push(im);
+      if (tier === 'micro') microMeshes.push(im);
+      else if (tier === 'mid') midMeshes.push(im);
       cGroup.add(im);
     };
 
     const castFloraShadow = currentPreset !== 'low';
-    addInst(teaGeo, teaMat, teaMatrices, teaColors, false);
-    addInst(teaLeafCardsGeo, sholaCanopyMat, teaMatrices, teaColors, false);
-    addInst(bananaStemGeo, bananaStemMat, bananaMatrices, undefined, castFloraShadow);
-    addInst(bananaFrondGeo, bananaFrondMat, bananaMatrices, bananaColors, castFloraShadow);
-    addInst(sholaTrunkGeo, sholaTrunkMat, sholaTrunkMats, undefined, true);
-    addInst(sholaCanopyGeo, sholaCanopyMat, sholaMatricesA, sholaColorsA, castFloraShadow);
-    addInst(sholaCanopyGeo, sholaCanopyAltMat, sholaMatricesB, sholaColorsB, castFloraShadow);
-    addInst(grassTuftGeo, grassTuftMat, grassTuftMatrices, grassTuftColors, false);
-    addInst(roadsideBushGeo, roadsideBushMat, bushMatricesA, bushColorsA, false);
-    addInst(roadsideBushGeo, sholaCanopyAltMat, bushMatricesB, bushColorsB, false);
-    addInst(rockGeo, rockMat, rockMatrices, undefined, true);
-    addInst(rockGeo, rockMat, stoneMatrices, undefined, false);
+    addInst(teaGeo, teaMat, teaMatrices, teaColors, false, true, 'hero');
+    addInst(teaLeafCardsGeo, sholaCanopyMat, teaMatrices, teaColors, false, true, 'mid');
+    addInst(bananaStemGeo, bananaStemMat, bananaMatrices, undefined, castFloraShadow, true, 'hero');
+    addInst(bananaFrondGeo, bananaFrondMat, bananaMatrices, bananaColors, castFloraShadow, true, 'hero');
+    addInst(arecaTrunkGeo, arecaTrunkMat, arecaMatrices, undefined, castFloraShadow, true, 'hero');
+    addInst(arecaCrownGeo, arecaCrownMat, arecaMatrices, arecaColors, castFloraShadow, true, 'hero');
+    addInst(sholaTrunkGeo, sholaTrunkMat, sholaTrunkMats, undefined, true, true, 'hero');
+    addInst(sholaCanopyGeo, sholaCanopyMat, sholaMatricesA, sholaColorsA, castFloraShadow, true, 'hero');
+    addInst(sholaCanopyGeo, sholaCanopyAltMat, sholaMatricesB, sholaColorsB, castFloraShadow, true, 'hero');
+    addInst(fernGeo, fernMat, fernMatrices, fernColors, false, true, 'micro');
+    addInst(grassTuftGeo, grassTuftMat, grassTuftMatrices, grassTuftColors, false, true, 'micro');
+    addInst(roadsideBushGeo, roadsideBushMat, bushMatricesA, bushColorsA, false, true, 'mid');
+    addInst(roadsideBushGeo, sholaCanopyAltMat, bushMatricesB, bushColorsB, false, true, 'mid');
+    addInst(cuttingBankGeo, cuttingBankMat, cuttingMatrices, undefined, castFloraShadow, true, 'hero');
+    addInst(rootGeo, sholaTrunkMat, rootMatrices, undefined, false, true, 'micro');
+    addInst(branchGeo, sholaTrunkMat, branchMatrices, undefined, false, true, 'micro');
+    addInst(rockGeoAngular, rockMat, rockMatrices, undefined, true, true, 'hero');
+    addStaticOrChunkRocks(addInst, rockGeo, rockMat, stoneMatrices, pebbleGeo, gravelMatrices);
     const prevAoCount = cGroup.children.length;
-    addInst(groundAoGeo, groundAoMat, aoMatrices, undefined, false, false);
+    addInst(groundAoGeo, groundAoMat, aoMatrices, undefined, false, false, 'micro');
     if (cGroup.children.length > prevAoCount) {
       cGroup.children[cGroup.children.length - 1].renderOrder = 1;
     }
 
     group.add(cGroup);
-    return { key, cx, cz, group: cGroup, geometries: geos, instancedMeshes };
+    return {
+      key,
+      cx,
+      cz,
+      group: cGroup,
+      geometries: geos,
+      instancedMeshes,
+      microMeshes,
+      midMeshes,
+      boundingSphere: chunkSphere,
+    };
   };
 
   let lastChunkX = Number.NaN;
@@ -1141,32 +1673,175 @@ export function createMunnarWorld(
     rippleCursor = (rippleCursor + 1) % MAX_RIPPLES;
   };
 
+  // Living Munnar extras: lit village cottages, rain-boosted waterfalls, post-rain rainbow, dusk crossing elephant
+  const worldExtras = createWorldExtras();
+  group.add(worldExtras.group);
+  // Hilltop destination: summit parking, railing, mist sea, Western Ghats, Kerala tea shop & night campfire
+  const summitScene = createSummitScene();
+  group.add(summitScene.group);
+  let lastTarWet = -1;
+  let lastPuddleFill = -1;
+  const _tarColorDry = new THREE.Color(0xffffff);
+  const _tarColorWet = new THREE.Color(0x889399);
+  const _mudColorDry = new THREE.Color(0xffffff);
+  const _mudColorWet = new THREE.Color(0xa68978);
+  const _frustum = new THREE.Frustum();
+  const _projScreenMatrix = new THREE.Matrix4();
+  let lastLodX = Number.NaN;
+  let lastLodZ = Number.NaN;
+  let lastLodChunkCount = -1;
+
   const update: MunnarWorld['update'] = (vx, vz, elapsed, opts) => {
     timeUniform.value = elapsed;
     parallaxUniform.value = opts.parallaxMud ? 1.0 : 0.0;
     translucencyUniform.value = opts.leafTranslucency ? 1.0 : 0.0;
     waterRippleUniform.value = opts.waterRipples ? 1.0 : 0.0;
-    godRaysGroup.visible = opts.godRays;
     skyMesh.position.set(vx, 0, vz);
     ensureChunks(vx, vz);
-    // Lossless shadow LOD: disable castShadow only on chunks far outside the active sun shadow frustum
-    const shadowDist = currentPreset === 'high' ? 140 : 88;
-    for (const entry of chunks.values()) {
-      const centerX = (entry.cx + 0.5) * CHUNK_SIZE;
-      const centerZ = (entry.cz + 0.5) * CHUNK_SIZE;
-      const inShadow = Math.hypot(centerX - vx, centerZ - vz) <= shadowDist;
-      for (const im of entry.instancedMeshes) {
-        if (im.userData.baseCastShadow) {
-          im.castShadow = inShadow;
+
+    const pal = opts.palette;
+    const rainAmt = opts.rainIntensity ?? 0;
+    const wetAmt = opts.wetness ?? 0;
+    const puddleFill = opts.puddleFill ?? 0;
+
+    if (pal) {
+      sunDirection.set(pal.sunDir[0], pal.sunDir[1], pal.sunDir[2]).normalize();
+      _moonDirVec.set(pal.moonDir[0], pal.moonDir[1], pal.moonDir[2]).normalize();
+
+      const atmo = realisticSky.update({
+        vx,
+        vz,
+        elapsed,
+        palette: pal,
+        sunDir: sunDirection,
+        moonDir: _moonDirVec,
+        rainIntensity: rainAmt,
+        lightningFlash: opts.lightningFlash ?? 0,
+        cloudCover: pal.cloudCover,
+        morningMistFactor: pal.morningMistFactor,
+      });
+
+      // Keep mountain stream shaders synced with the live sky dome & moon/sun specular
+      waterMat.uniforms.uSunDir.value.copy(sunDirection);
+      waterMat.uniforms.uMoonDir.value.copy(_moonDirVec);
+      waterMat.uniforms.uSkyZenith.value.set(pal.zenithColor);
+      waterMat.uniforms.uSkyHorizon.value.set(pal.horizonColor);
+      waterMat.uniforms.uSunColor.value.set(pal.sunColor);
+      waterMat.uniforms.uMoonOpacity.value = pal.moonOpacity;
+      waterMat.uniforms.uCloudCover.value = atmo.cloudDensity;
+      waterMat.uniforms.uNightFactor.value = pal.nightFactor;
+
+      godRaysGroup.visible = opts.godRays && atmo.crepuscularStrength > 0.06;
+      rayMat.uniforms.uColor.value.set(pal.mistWarmColor);
+      rayMat.uniforms.uIntensity.value = atmo.crepuscularStrength;
+
+      // Blend distant Western Ghats silhouettes into live aerial perspective haze color
+      _ridgeHazeCol.set(pal.horizonColor);
+      for (let i = 0; i < ridgeRingEntries.length; i++) {
+        const rr = ridgeRingEntries[i];
+        _ridgeBaseCol.copy(rr.day).lerp(rr.night, Math.min(1, pal.nightFactor * 0.92 + pal.duskFactor * 0.25));
+        const hazeAmt = (i === 0 ? 0.22 : 0.44) + atmo.mistDensity * 0.28 + rainAmt * 0.16;
+        rr.mat.color.copy(_ridgeBaseCol).lerp(_ridgeHazeCol, Math.min(0.82, hazeAmt));
+      }
+    } else {
+      godRaysGroup.visible = opts.godRays;
+    }
+
+    // Wet darker road & glossy rainwater runoff during and after rain (scale envMap down at night so puddles never glow grey)
+    const nightEnvScale = 1.0 - (pal?.nightFactor ?? 0) * 0.85;
+    if (Math.abs(wetAmt - lastTarWet) > 0.02) {
+      lastTarWet = wetAmt;
+      tarMaterial.color.copy(_tarColorDry).lerp(_tarColorWet, wetAmt);
+      tarMaterial.roughness = 1.0 - wetAmt * 0.62;
+      mudMaterial.color.copy(_mudColorDry).lerp(_mudColorWet, wetAmt);
+    }
+    tarMaterial.envMapIntensity = wetAmt * 0.65 * nightEnvScale;
+    mudMaterial.envMapIntensity = (0.18 + wetAmt * 0.34) * nightEnvScale;
+    tarPuddleMat.envMapIntensity = 0.72 * nightEnvScale;
+    puddleMat.envMapIntensity = 0.56 * nightEnvScale;
+
+    // Fill tar puddles & muddy trail pools as monsoon rain builds
+    if (Math.abs(puddleFill - lastPuddleFill) > 0.04) {
+      lastPuddleFill = puddleFill;
+      tarPuddleMat.opacity = 0.34 + puddleFill * 0.46;
+      puddleMat.opacity = 0.68 + puddleFill * 0.24;
+      if (tarPuddleInst) tarPuddleInst.visible = true;
+      if (mudPoolInst) mudPoolInst.visible = true;
+    }
+
+    // Lossless shadow & distant micro-detail LOD (dirty-checked: only re-evaluates when moved > 2.5m or chunks changed)
+    if (
+      chunks.size !== lastLodChunkCount ||
+      Number.isNaN(lastLodX) ||
+      Math.hypot(vx - lastLodX, vz - lastLodZ) > 2.5
+    ) {
+      lastLodX = vx;
+      lastLodZ = vz;
+      lastLodChunkCount = chunks.size;
+      const shadowDist = currentPreset === 'high' ? 108 : 72;
+      const microDist = isSoftwareGl ? 96 : 118;
+      const midDist = isSoftwareGl ? 150 : 185;
+      for (const entry of chunks.values()) {
+        const centerX = (entry.cx + 0.5) * CHUNK_SIZE;
+        const centerZ = (entry.cz + 0.5) * CHUNK_SIZE;
+        const dist = Math.hypot(centerX - vx, centerZ - vz);
+        const inShadow = dist <= shadowDist;
+        const showMicro = dist <= microDist;
+        const showMid = dist <= midDist;
+        for (let i = 0; i < entry.instancedMeshes.length; i++) {
+          const im = entry.instancedMeshes[i];
+          if (im.userData.baseCastShadow) im.castShadow = inShadow;
+        }
+        for (let i = 0; i < entry.microMeshes.length; i++) {
+          entry.microMeshes[i].visible = showMicro;
+        }
+        for (let i = 0; i < entry.midMeshes.length; i++) {
+          entry.midMeshes[i].visible = showMid;
         }
       }
     }
+
+    // Update summit tea shop, mist sea, cattle, monkeys, tea pickers, waterfall & campfire
+    summitScene.update({
+      elapsed,
+      dt: opts.dt ?? 0.016,
+      nightFactor: pal?.nightFactor ?? 0,
+      duskFactor: pal?.duskFactor ?? 0,
+      rainIntensity: rainAmt,
+      waterfallBoost: opts.waterfallBoost ?? 0,
+      playerX: vx,
+      playerZ: vz,
+    });
+
+    // Update lit village cottages, waterfalls, rainbow & dusk crossing elephant
+    return worldExtras.update({
+      elapsed,
+      dt: opts.dt ?? 0.016,
+      vx,
+      vz,
+      nightFactor: pal?.nightFactor ?? 0,
+      duskFactor: pal?.duskFactor ?? 0,
+      dawnFactor: pal?.dawnFactor ?? 0,
+      rainIntensity: rainAmt,
+      waterfallBoost: opts.waterfallBoost ?? 0,
+      rainbowIntensity: opts.rainbowIntensity ?? 0,
+      sunDir: sunDirection,
+      skyHour: pal?.skyHour ?? 8.5,
+    });
   };
 
   const setEnvMap = (envMap: THREE.Texture | null) => {
     const toggledNull = (puddleMat.envMap === null) !== (envMap === null);
     puddleMat.envMap = envMap;
-    if (toggledNull) puddleMat.needsUpdate = true;
+    tarPuddleMat.envMap = envMap;
+    tarMaterial.envMap = envMap;
+    rockMat.envMap = envMap;
+    mudMaterial.envMap = envMap;
+    if (toggledNull) {
+      puddleMat.needsUpdate = true;
+      tarPuddleMat.needsUpdate = true;
+      tarMaterial.needsUpdate = true;
+    }
   };
 
   const setPreset = (preset: GraphicsPreset) => {
@@ -1184,6 +1859,22 @@ export function createMunnarWorld(
     ensureChunks(prevX, prevZ);
   };
 
+  const applyFrustumCulling = (camera: THREE.PerspectiveCamera) => {
+    camera.updateMatrixWorld();
+    camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+    _projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    _frustum.setFromProjectionMatrix(_projScreenMatrix);
+    for (const entry of chunks.values()) {
+      entry.group.visible = _frustum.intersectsSphere(entry.boundingSphere);
+    }
+  };
+
+  const restoreAllChunksVisible = () => {
+    for (const entry of chunks.values()) {
+      entry.group.visible = true;
+    }
+  };
+
   return {
     group,
     skyMesh,
@@ -1191,13 +1882,21 @@ export function createMunnarWorld(
     sunDirection,
     update,
     addWaterRipple,
+    stampTyreTrack,
+    getSummitInteractionTarget: summitScene.getInteractionTarget,
+    radioWorldPos: summitScene.radioWorldPos,
     setEnvMap,
     setPreset,
+    applyFrustumCulling,
+    restoreAllChunksVisible,
     dispose: () => {
       for (const entry of chunks.values()) {
         disposeChunk(entry);
       }
       chunks.clear();
+      trackMesh.dispose();
+      worldExtras.dispose();
+      summitScene.dispose();
       disposables.forEach((d) => d.dispose());
     },
   };
@@ -1387,4 +2086,150 @@ function createTrailSignTexture(): THREE.CanvasTexture {
   tex.generateMipmaps = true;
   tex.anisotropy = 4;
   return tex;
+}
+
+function addStaticOrChunkRocks(
+  addInst: (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    mats: THREE.Matrix4[],
+    cols?: THREE.Color[],
+    castShadow?: boolean,
+    receiveShadow?: boolean,
+    tier?: 'hero' | 'mid' | 'micro'
+  ) => void,
+  stoneGeo: THREE.BufferGeometry,
+  rockMat: THREE.Material,
+  stoneMats: THREE.Matrix4[],
+  pebbleGeo: THREE.BufferGeometry,
+  gravelMats: THREE.Matrix4[]
+): void {
+  addInst(stoneGeo, rockMat, stoneMats, undefined, false, true, 'micro');
+  addInst(pebbleGeo, rockMat, gravelMats, undefined, false, true, 'micro');
+}
+
+// Sculpt 3 distinct realistic boulder silhouettes matching physics dome heights
+function buildBoulderGeo(variant: 0 | 1 | 2): THREE.BufferGeometry {
+  const geo = new THREE.DodecahedronGeometry(1.0, variant === 2 ? 2 : 1);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+    const n = noise2D(x * 1.9 + variant * 7.3, z * 1.9 - y * 1.1) - 0.5;
+    if (variant === 0) {
+      // Flat climbable granite slab
+      y *= y > 0 ? 0.62 : 0.72;
+      x *= 1.0 + n * 0.24;
+      z *= 1.0 + n * 0.22;
+    } else if (variant === 1) {
+      // Angular fractured Western Ghats rock block
+      const ridge = 1 + n * 0.36;
+      x *= ridge;
+      z *= ridge;
+      y = y > 0.35 ? y * 0.85 : y * (0.95 + n * 0.16);
+    } else {
+      // Rounded weathered embedded boulder
+      const bump = 1 + n * 0.22;
+      x *= bump;
+      z *= bump;
+      y *= bump * 0.92;
+    }
+    pos.setXYZ(i, x, y, z);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Lush Kerala areca nut palm crown (12 wide arching & drooping feathery fronds in 2 tiers)
+function buildArecaCrownGeo(): THREE.BufferGeometry {
+  const fronds = 12;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  let offset = 0;
+  for (let f = 0; f < fronds; f++) {
+    const isUpper = f < 6;
+    const tierIdx = f % 6;
+    const yaw = (tierIdx / 6) * Math.PI * 2 + (isUpper ? 0 : Math.PI / 6) + (f % 3) * 0.08;
+    const cy = Math.cos(yaw);
+    const sy = Math.sin(yaw);
+    const len = isUpper ? 2.8 + (tierIdx % 2) * 0.35 : 3.4 + (tierIdx % 3) * 0.35;
+    const segs = 4;
+    const w = isUpper ? 1.18 : 1.32;
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const dist = t * len;
+      const lift = isUpper ? 1.35 : 0.78;
+      const droop = isUpper ? 1.18 : 2.15;
+      const y = 6.7 + Math.sin(t * Math.PI * 0.8) * lift - t * t * droop;
+      const lx = dist * cy - w * 0.5 * sy;
+      const lz = dist * sy + w * 0.5 * cy;
+      const rx = dist * cy + w * 0.5 * sy;
+      const rz = dist * sy - w * 0.5 * cy;
+      positions.push(lx, y, lz, rx, y, rz);
+      uvs.push(0, t, 1, t);
+    }
+    for (let i = 0; i < segs; i++) {
+      const a = offset + i * 2;
+      indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    offset += (segs + 1) * 2;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Low feathery tropical fern rosette (5 arching alpha-cut fern fronds)
+function buildFernRosetteGeo(): THREE.BufferGeometry {
+  const fronds = 5;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  let offset = 0;
+  for (let f = 0; f < fronds; f++) {
+    const yaw = (f / fronds) * Math.PI * 2 + 0.3;
+    const cy = Math.cos(yaw);
+    const sy = Math.sin(yaw);
+    const len = 0.95 + (f % 2) * 0.25;
+    const w = 0.52;
+    const segs = 3;
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const d = t * len;
+      const y = 0.08 + Math.sin(t * Math.PI * 0.8) * 0.55 - t * t * 0.22;
+      positions.push(
+        d * cy - w * 0.5 * sy, y, d * sy + w * 0.5 * cy,
+        d * cy + w * 0.5 * sy, y, d * sy - w * 0.5 * cy
+      );
+      uvs.push(0, t, 1, t);
+    }
+    for (let i = 0; i < segs; i++) {
+      const a = offset + i * 2;
+      indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    offset += (segs + 1) * 2;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Draped gnarled root cluster hugging the earthen cutting slope
+function buildExposedRootGeo(): THREE.BufferGeometry {
+  const curve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0.42, 0.42, -0.35),
+    new THREE.Vector3(0.05, 0.22, -0.06),
+    new THREE.Vector3(-0.22, -0.04, 0.22),
+    new THREE.Vector3(-0.42, -0.32, 0.48),
+  ]);
+  const geo = new THREE.TubeGeometry(curve, 8, 0.045, 5, false);
+  return geo;
 }

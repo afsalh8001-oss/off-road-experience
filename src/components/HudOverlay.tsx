@@ -1,6 +1,10 @@
 import { useEffect, useRef } from 'react';
 import {
   Camera,
+  Clock,
+  CloudFog,
+  Coins,
+  Image as ImageIcon,
   Lightbulb,
   Pause,
   RotateCcw,
@@ -9,7 +13,8 @@ import {
   Wind,
 } from 'lucide-react';
 import type { HudSnapshot } from '../game/engine';
-import { getRoadNodes, getStreamCrossings } from '../game/worldMath';
+import { formatTrailTime } from '../game/progression';
+import { getRoadNodes, getStreamCrossings, getSummitLayout } from '../game/worldMath';
 
 interface HudOverlayProps {
   hud: HudSnapshot;
@@ -17,7 +22,12 @@ interface HudOverlayProps {
   muted: boolean;
   onToggleCamera: () => void;
   onToggleLights: () => void;
+  onToggleFogLights: () => void;
+  onAdvanceSky: () => void;
   onToggleWipers: () => void;
+  onTriggerWasher?: () => void;
+  onToggleDomeLight?: () => void;
+  onToggleHandbrake?: () => void;
   onToggleLowRange: () => void;
   onToggleDiffLock: () => void;
   onToggleMute: () => void;
@@ -27,6 +37,12 @@ interface HudOverlayProps {
   onIgnitionRelease: () => void;
   onShiftGear: (delta: -1 | 1) => void;
   onTouchInput: (partial: { throttle?: number; brake?: number; steer?: number }) => void;
+  onOpenPhotoMode: () => void;
+  onToggleShop: () => void;
+  onTriggerWinch: () => void;
+  onToggleWalking: () => void;
+  onInteract: () => void;
+  onSkipCinematic: () => void;
 }
 
 export function HudOverlay({
@@ -35,7 +51,12 @@ export function HudOverlay({
   muted,
   onToggleCamera,
   onToggleLights,
+  onToggleFogLights,
+  onAdvanceSky,
   onToggleWipers,
+  onTriggerWasher,
+  onToggleDomeLight,
+  onToggleHandbrake,
   onToggleLowRange,
   onToggleDiffLock,
   onToggleMute,
@@ -45,6 +66,12 @@ export function HudOverlay({
   onIgnitionRelease,
   onShiftGear,
   onTouchInput,
+  onOpenPhotoMode,
+  onToggleShop,
+  onTriggerWinch,
+  onToggleWalking,
+  onInteract,
+  onSkipCinematic,
 }: HudOverlayProps) {
   const mapCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -55,11 +82,13 @@ export function HudOverlay({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const w = canvas.width;
-    const h = canvas.height;
+    const DPR = 2;
+    const w = canvas.width / DPR;
+    const h = canvas.height / DPR;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    ctx.fillStyle = 'rgba(13, 21, 17, 0.88)';
+    ctx.fillStyle = 'rgba(13, 21, 17, 0.90)';
     ctx.fillRect(0, 0, w, h);
 
     // Subtle map grid
@@ -111,6 +140,20 @@ export function HudOverlay({
       ctx.stroke();
     }
 
+    // Draw summit Chaya Kada tea shop marker
+    const shop = getSummitLayout().teaShop;
+    const sp = toMap(shop.x, shop.z);
+    if (sp.x >= -10 && sp.x <= w + 10 && sp.y >= -10 && sp.y <= h + 10) {
+      ctx.fillStyle = '#d99b43';
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f5ecd7';
+      ctx.font = 'bold 8px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('CHAYA', sp.x, sp.y - 7);
+    }
+
     // Vehicle direction arrow centered
     ctx.save();
     ctx.translate(w * 0.5, h * 0.5);
@@ -124,12 +167,6 @@ export function HudOverlay({
     ctx.closePath();
     ctx.fill();
     ctx.restore();
-
-    // North indicator
-    ctx.fillStyle = '#d99b43';
-    ctx.font = 'bold 10px monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText('N', w * 0.5, 13);
   }, [hud.vehicleX, hud.vehicleZ, hud.heading]);
 
   const rpmRatio = Math.min(1, hud.rpm / 5400);
@@ -145,15 +182,18 @@ export function HudOverlay({
 
   return (
     <div
-      className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 sm:p-5"
+      className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-4 antialiased sm:p-5"
       data-testid="playing-hud"
     >
       {/* Top Perimeter Row */}
       <div className="flex items-start justify-between gap-4">
-        {/* Top-Left: Live Minimap + Compact Readout */}
+        {/* Top-Left: Live 2x Crisp Minimap + Sharp HTML Readout */}
         <div className="flex flex-col gap-1.5">
-          <div className="relative overflow-hidden border border-[#f2f0e8]/22 bg-[#0e1512]/80">
-            <canvas ref={mapCanvasRef} width={136} height={136} className="block h-[120px] w-[120px] sm:h-[136px] sm:w-[136px]" />
+          <div className="relative overflow-hidden border border-[#f2f0e8]/24 bg-[#0e1512]/88">
+            <canvas ref={mapCanvasRef} width={272} height={272} className="block h-[120px] w-[120px] sm:h-[136px] sm:w-[136px]" />
+            <span className="pointer-events-none absolute top-1 left-1/2 -translate-x-1/2 font-mono text-[10px] font-bold leading-none text-[#e6b35a]">
+              N
+            </span>
           </div>
           <div className="flex items-center gap-2.5 text-[11px] font-mono tabular-nums text-[#e5e9e2]" style={{ textShadow: '0 1px 4px rgba(0,0,0,0.85)' }}>
             <span>{hud.altitudeM}m</span>
@@ -163,6 +203,32 @@ export function HudOverlay({
               <>
                 <span aria-hidden="true">·</span>
                 <span className="text-[#e6c486]">{hud.fps} FPS</span>
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2 text-[10px] font-mono tabular-nums text-[#cfd6ce]" style={{ textShadow: '0 1px 4px rgba(0,0,0,0.9)' }}>
+            <span>{hud.clockTime} IST</span>
+            <span aria-hidden="true">·</span>
+            <span>{hud.skyPhaseLabel}</span>
+            <span aria-hidden="true">·</span>
+            <span>{hud.weatherLabel}</span>
+          </div>
+          <div className="flex items-center gap-2 text-[10px] font-mono tabular-nums text-[#f1cb80]" style={{ textShadow: '0 1px 4px rgba(0,0,0,0.9)' }}>
+            <span className="flex items-center gap-1">
+              <Coins className="h-3 w-3" /> {hud.coins}
+            </span>
+            {hud.trailTimeS > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{formatTrailTime(hud.trailTimeS)}</span>
+              </>
+            )}
+            {hud.activeMission && hud.activeMissionLabel && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#9de8b8]">
+                  {hud.activeMissionLabel} {Math.round(hud.activeMission.cargoHealth)}%
+                </span>
               </>
             )}
           </div>
@@ -178,18 +244,39 @@ export function HudOverlay({
             <Camera className="h-4 w-4" />
           </HudIconButton>
           <HudIconButton
-            title="Headlights [H]"
-            active={hud.headlights}
+            title={`Headlights: ${hud.passLight ? 'PASS' : hud.headlightMode.toUpperCase()} [H] · Hold [N] Pass`}
+            active={hud.headlights || hud.passLight}
             onClick={onToggleLights}
           >
-            <Lightbulb className="h-4 w-4" />
+            <Lightbulb className={`h-4 w-4 ${hud.headlightMode === 'high' || hud.passLight ? 'text-[#52b3ff]' : ''}`} />
           </HudIconButton>
           <HudIconButton
-            title="Wipers [F]"
+            title="Fog Lamps [L]"
+            active={hud.fogLights}
+            onClick={onToggleFogLights}
+          >
+            <CloudFog className="h-4 w-4" />
+          </HudIconButton>
+          <HudIconButton
+            title="Advance Sky Time [T] (IST clock stays real)"
+            active={false}
+            onClick={onAdvanceSky}
+          >
+            <Clock className="h-4 w-4" />
+          </HudIconButton>
+          <HudIconButton
+            title={`Wipers: ${hud.wiperMode.toUpperCase()} [F]`}
             active={hud.wipers}
             onClick={onToggleWipers}
           >
-            <Wind className="h-4 w-4" />
+            <Wind className={`h-4 w-4 ${hud.wiperMode === 'fast' ? 'text-[#52b3ff]' : ''}`} />
+          </HudIconButton>
+          <HudIconButton
+            title="Photo Mode [P]"
+            active={hud.photoMode}
+            onClick={onOpenPhotoMode}
+          >
+            <ImageIcon className="h-4 w-4" />
           </HudIconButton>
           <HudIconButton
             title="Recover to road [R]"
@@ -214,6 +301,49 @@ export function HudOverlay({
           </HudIconButton>
         </div>
       </div>
+
+      {/* Summit Arrival Cinematic Title */}
+      {hud.cinematicTitle && (
+        <div
+          className="pointer-events-auto fixed bottom-24 left-1/2 z-20 -translate-x-1/2 border border-[#d99b43]/55 bg-[#0e1512]/82 px-7 py-3.5 text-center"
+          onClick={onSkipCinematic}
+        >
+          <div className="font-mono text-[10px] uppercase tracking-[0.2em] text-[#d99b43]">
+            ചായക്കട · Summit Reached
+          </div>
+          <div className="mt-1 text-xl font-bold tracking-[0.04em] text-[#f5f1e6]">
+            {hud.cinematicTitle}
+          </div>
+          <div className="mt-1 font-mono text-[10px] text-[#aeb9af]">
+            Click or press Space to skip
+          </div>
+        </div>
+      )}
+
+      {/* Contextual Summit Interaction Prompt */}
+      {hud.interactionPrompt && !hud.cinematicTitle && (
+        <div className="pointer-events-auto fixed bottom-20 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 border border-[#d99b43]/55 bg-[#0e1512]/90 px-4 py-2 font-mono text-[11px] text-[#f5ead2]">
+          <span>{hud.interactionPrompt}</span>
+          {hud.nearSummitShop && (
+            <button
+              type="button"
+              onClick={onToggleShop}
+              className="cursor-pointer border border-[#d99b43] bg-[#d99b43] px-2.5 py-0.5 text-[10px] font-semibold uppercase text-[#0e1512]"
+            >
+              Shop [U]
+            </button>
+          )}
+          {hud.isWalking && hud.interactionPrompt.includes('[X]') && (
+            <button
+              type="button"
+              onClick={onInteract}
+              className="cursor-pointer border border-[#f2f0e8]/30 bg-[#1a261f] px-2.5 py-0.5 text-[10px] font-semibold uppercase text-[#f2efe6]"
+            >
+              Use [X]
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Transient Contextual Notice (top-center so cockpit gauges & windshield stay unobstructed) */}
       {hud.notice && (
@@ -298,7 +428,92 @@ export function HudOverlay({
                   : 'border-[#f2f0e8]/22 bg-[#0e1512]/80 text-[#e4eae2] hover:border-[#d99b43]/70'
               }`}
             >
-              DIFF [N]
+              DIFF [B]
+            </button>
+            {onToggleHandbrake && (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="hud-handbrake"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleHandbrake();
+                }}
+                className={`min-h-[36px] cursor-pointer border px-3 font-mono text-[11px] font-semibold uppercase transition-colors ${
+                  hud.handbrakeEngaged
+                    ? 'border-[#ef5340] bg-[#ef5340] text-[#fff6f4]'
+                    : 'border-[#f2f0e8]/22 bg-[#0e1512]/80 text-[#e4eae2] hover:border-[#ef5340]/70'
+                }`}
+                title="Toggle Handbrake [Space]"
+              >
+                {hud.handbrakeEngaged ? 'PARK ON' : 'PARK'} [SPC]
+              </button>
+            )}
+            {onTriggerWasher && (
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onTriggerWasher();
+                }}
+                className={`min-h-[36px] cursor-pointer border px-3 font-mono text-[11px] font-semibold uppercase transition-colors ${
+                  hud.washerActive
+                    ? 'border-[#58b8e5] bg-[#58b8e5] text-[#0e1512]'
+                    : 'border-[#f2f0e8]/22 bg-[#0e1512]/80 text-[#e4eae2] hover:border-[#58b8e5]/70'
+                }`}
+              >
+                WASH [J]
+              </button>
+            )}
+            {onToggleDomeLight && (
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onToggleDomeLight();
+                }}
+                className={`min-h-[36px] cursor-pointer border px-3 font-mono text-[11px] font-semibold uppercase transition-colors ${
+                  hud.domeLight
+                    ? 'border-[#f0c775] bg-[#f0c775] text-[#0e1512]'
+                    : 'border-[#f2f0e8]/22 bg-[#0e1512]/80 text-[#e4eae2] hover:border-[#f0c775]/70'
+                }`}
+              >
+                DOME [K]
+              </button>
+            )}
+            {hud.winchOwned && (
+              <button
+                type="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onTriggerWinch();
+                }}
+                className={`min-h-[36px] cursor-pointer border px-3 font-mono text-[11px] font-semibold uppercase transition-colors ${
+                  hud.winchActive
+                    ? 'border-[#d99b43] bg-[#d99b43] text-[#0e1512]'
+                    : 'border-[#f2f0e8]/22 bg-[#0e1512]/80 text-[#e4eae2] hover:border-[#d99b43]/70'
+                }`}
+              >
+                WINCH [Y]
+              </button>
+            )}
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleWalking();
+              }}
+              className={`min-h-[36px] cursor-pointer border px-3 font-mono text-[11px] font-semibold uppercase transition-colors ${
+                hud.isWalking
+                  ? 'border-[#58b87d] bg-[#58b87d] text-[#0e1512]'
+                  : 'border-[#f2f0e8]/22 bg-[#0e1512]/80 text-[#e4eae2] hover:border-[#d99b43]/70'
+              }`}
+            >
+              {hud.isWalking ? 'IN 4X4 [O]' : 'EXIT [O]'}
             </button>
             {hud.indicatorDir !== 0 && (
               <span className="flex min-h-[36px] animate-pulse items-center border border-[#58b87d]/80 bg-[#0e1512]/88 px-2.5 font-mono text-[11px] font-bold uppercase text-[#7fe3a3]">

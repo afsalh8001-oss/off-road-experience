@@ -2,7 +2,7 @@ export type GraphicsPreset = 'low' | 'medium' | 'high';
 export type ControlScheme = 'wasd' | 'arrows';
 export type CameraMode = 'chase' | 'cockpit';
 export type SurfaceType = 'tar' | 'mud' | 'grass' | 'stream';
-export type PaintColorId = 'forest' | 'terracotta' | 'slate';
+export type PaintColorId = 'forest' | 'terracotta' | 'slate' | 'gold';
 
 export interface PaintColorOption {
   id: PaintColorId;
@@ -33,6 +33,13 @@ export const PAINT_COLORS: readonly PaintColorOption[] = [
     bodyHex: 0x264e68,
     swatchHex: '#264e68',
     roofHex: 0xd8ceb9,
+  },
+  {
+    id: 'gold',
+    label: 'Munnar Tea Gold',
+    bodyHex: 0xb88928,
+    swatchHex: '#b88928',
+    roofHex: 0xe8dec5,
   },
 ];
 

@@ -69,9 +69,13 @@ export interface AudioUpdateParams {
   slipAmount: number;
   wiperPhase: number;
   wipersOn: boolean;
+  washerActive?: boolean;
   indicatorDir: -1 | 0 | 1;
   biome: BiomeType;
   rainIntensity: number;
+  nightFactor?: number;
+  dawnFactor?: number;
+  waterfallBoost?: number;
   cameraX: number;
   cameraY: number;
   cameraZ: number;
@@ -84,6 +88,7 @@ export interface AudioUpdateParams {
   vehicleX: number;
   vehicleY: number;
   vehicleZ: number;
+  radioWorldPos?: { x: number; y: number; z: number };
   dt: number;
 }
 
@@ -192,6 +197,8 @@ export class OffroadAudioEngine {
   private frogTimer = 2.8;
   private templeTimer = 8.0;
   private cattleTimer = 13.0;
+  private radioNoteTimer = 0.5;
+  private radioNoteIdx = 0;
   private envPhase = 0;
 
   private initialized = false;
@@ -821,25 +828,58 @@ export class OffroadAudioEngine {
   public playHandbrake(engaged: boolean): void {
     if (!this.initialized || !this.ctx || !this.interiorSfxBus || this.mix.muted) return;
     const key: SoundKey = engaged ? 'handbrake_pull' : 'handbrake_release';
-    if (this.playBufferOneShot(key, this.interiorSfxBus, 0.42)) return;
+    if (this.playBufferOneShot(key, this.interiorSfxBus, 0.45)) return;
     const now = this.ctx.currentTime;
-    const count = engaged ? 5 : 1;
-    for (let i = 0; i < count; i++) {
-      const t = now + i * 0.036;
+    if (engaged) {
+      // Crisp 6-tooth mechanical steel ratchet clicks as lever pulls up
+      for (let i = 0; i < 6; i++) {
+        const t = now + i * 0.044;
+        const osc = this.ctx.createOscillator();
+        const f = this.ctx.createBiquadFilter();
+        const g = this.ctx.createGain();
+        osc.type = 'triangle';
+        const base = 980 + i * 75;
+        osc.frequency.setValueAtTime(base, t);
+        osc.frequency.exponentialRampToValueAtTime(base * 0.34, t + 0.018);
+        f.type = 'bandpass';
+        f.frequency.setValueAtTime(1750 + i * 110, t);
+        f.Q.value = 3.2;
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(0.085, t + 0.002);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.024);
+        osc.connect(f); f.connect(g); g.connect(this.interiorSfxBus);
+        osc.onended = () => { osc.disconnect(); f.disconnect(); g.disconnect(); };
+        osc.start(t);
+        osc.stop(t + 0.028);
+      }
+      // Subtle low lock thud on final tooth
+      const thud = this.ctx.createOscillator();
+      const tg = this.ctx.createGain();
+      const lt = now + 6 * 0.044;
+      thud.type = 'sine';
+      thud.frequency.setValueAtTime(185, lt);
+      thud.frequency.exponentialRampToValueAtTime(68, lt + 0.065);
+      tg.gain.setValueAtTime(0.001, lt);
+      tg.gain.linearRampToValueAtTime(0.11, lt + 0.005);
+      tg.gain.exponentialRampToValueAtTime(0.001, lt + 0.08);
+      thud.connect(tg); tg.connect(this.interiorSfxBus);
+      thud.onended = () => { thud.disconnect(); tg.disconnect(); };
+      thud.start(lt);
+      thud.stop(lt + 0.09);
+    } else {
+      // Button detent click + release drop clunk
       const osc = this.ctx.createOscillator();
       const g = this.ctx.createGain();
-      osc.type = 'square';
-      const base = engaged ? 720 + i * 55 : 420;
-      osc.frequency.setValueAtTime(base, t);
-      osc.frequency.exponentialRampToValueAtTime(base * 0.48, t + 0.022);
-      g.gain.setValueAtTime(0.001, t);
-      g.gain.linearRampToValueAtTime(engaged ? 0.055 : 0.11, t + 0.004);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.028);
-      osc.connect(g);
-      g.connect(this.interiorSfxBus);
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(640, now);
+      osc.frequency.exponentialRampToValueAtTime(210, now + 0.045);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.12, now + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
+      osc.connect(g); g.connect(this.interiorSfxBus);
       osc.onended = () => { osc.disconnect(); g.disconnect(); };
-      osc.start(t);
-      osc.stop(t + 0.032);
+      osc.start(now);
+      osc.stop(now + 0.065);
     }
   }
 
@@ -922,25 +962,48 @@ export class OffroadAudioEngine {
     osc.stop(now + dur + 0.01);
   }
 
-  public playWiperSweep(): void {
+  public playWiperSweep(dry = false): void {
     if (!this.initialized || !this.ctx || !this.interiorSfxBus || !this.whiteNoiseBuf || this.mix.muted) return;
-    if (this.playBufferOneShot('wiper_sweep', this.interiorSfxBus, 0.25)) return;
+    if (!dry && this.playBufferOneShot('wiper_sweep', this.interiorSfxBus, 0.25)) return;
     const now = this.ctx.currentTime;
     const src = this.ctx.createBufferSource();
     src.buffer = this.whiteNoiseBuf;
     const f = this.ctx.createBiquadFilter();
     f.type = 'bandpass';
-    f.frequency.setValueAtTime(520, now);
-    f.frequency.linearRampToValueAtTime(780, now + 0.14);
-    f.Q.value = 3.2;
+    f.frequency.setValueAtTime(dry ? 980 : 520, now);
+    f.frequency.linearRampToValueAtTime(dry ? 1480 : 780, now + 0.14);
+    f.Q.value = dry ? 5.8 : 3.2;
     const g = this.ctx.createGain();
     g.gain.setValueAtTime(0.001, now);
-    g.gain.linearRampToValueAtTime(0.035, now + 0.06);
+    g.gain.linearRampToValueAtTime(dry ? 0.042 : 0.035, now + 0.05);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
     src.connect(f); f.connect(g); g.connect(this.interiorSfxBus);
     src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
     src.start(now);
     src.stop(now + 0.24);
+  }
+
+  public playWasherSpray(): void {
+    if (!this.initialized || !this.ctx || !this.interiorSfxBus || !this.whiteNoiseBuf || this.mix.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.whiteNoiseBuf;
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(1600, now);
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(3400, now);
+    bp.Q.value = 1.4;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.075, now + 0.05);
+    g.gain.setValueAtTime(0.068, now + 0.65);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+    src.connect(hp); hp.connect(bp); bp.connect(g); g.connect(this.interiorSfxBus);
+    src.onended = () => { src.disconnect(); hp.disconnect(); bp.disconnect(); g.disconnect(); };
+    src.start(now);
+    src.stop(now + 0.98);
   }
 
   public playSuspensionThud(intensity = 0.6): void {
@@ -960,6 +1023,31 @@ export class OffroadAudioEngine {
     osc.onended = () => { osc.disconnect(); g.disconnect(); };
     osc.start(now);
     osc.stop(now + 0.21);
+  }
+
+  public playGravelCrunch(intensity = 0.5): void {
+    if (!this.initialized || !this.ctx || !this.exteriorSfxBus || !this.whiteNoiseBuf || this.mix.muted) return;
+    const amp = Math.max(0.08, Math.min(1, intensity));
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.whiteNoiseBuf;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass';
+    f.frequency.setValueAtTime(1600 + Math.random() * 1400, now);
+    f.Q.value = 1.9;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.048 * amp, now + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.055 + Math.random() * 0.035);
+    src.connect(f);
+    f.connect(g);
+    g.connect(this.exteriorSfxBus);
+    src.onended = () => {
+      src.disconnect();
+      f.disconnect();
+      g.disconnect();
+    };
+    src.start(now, Math.random() * 0.4, 0.095);
   }
 
   public playBodyHit(intensity = 0.7): void {
@@ -1089,13 +1177,198 @@ export class OffroadAudioEngine {
     this.crankGain.gain.setTargetAtTime(active ? 0.14 : 0, now, 0.035);
   }
 
-  private scheduleBirds(dt: number, biome: BiomeType, x: number, y: number, z: number): void {
+  public playThunder(power = 0.85): void {
     if (!this.ctx || !this.envCabinFilter || this.mix.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.pinkNoiseBuf;
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(190 + power * 180, now);
+    lp.frequency.exponentialRampToValueAtTime(52, now + 3.4);
+    const g = this.ctx.createGain();
+    const peak = Math.min(0.45, 0.24 + power * 0.2);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(peak, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(peak * 0.45, now + 0.75);
+    g.gain.linearRampToValueAtTime(peak * 0.62, now + 1.15);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 4.2);
+    src.connect(lp);
+    lp.connect(g);
+    g.connect(this.envCabinFilter);
+    src.onended = () => {
+      src.disconnect();
+      lp.disconnect();
+      g.disconnect();
+    };
+    src.start(now);
+    src.stop(now + 4.3);
+  }
+
+  public playTeaPour(): void {
+    if (!this.ctx || !this.interiorSfxBus || this.mix.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.pinkNoiseBuf;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(1150, now);
+    bp.frequency.exponentialRampToValueAtTime(2450, now + 0.72);
+    bp.Q.value = 3.2;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.11, now + 0.1);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.interiorSfxBus);
+    src.onended = () => {
+      src.disconnect();
+      bp.disconnect();
+      g.disconnect();
+    };
+    src.start(now);
+    src.stop(now + 0.9);
+  }
+
+  public playCoinChime(): void {
+    if (!this.ctx || !this.interiorSfxBus || this.mix.muted) return;
+    const now = this.ctx.currentTime;
+    [987.77, 1318.51].forEach((freq, idx) => {
+      const osc = this.ctx!.createOscillator();
+      const g = this.ctx!.createGain();
+      osc.type = 'triangle';
+      const t = now + idx * 0.08;
+      osc.frequency.setValueAtTime(freq, t);
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.linearRampToValueAtTime(0.085, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      osc.connect(g);
+      g.connect(this.interiorSfxBus!);
+      osc.onended = () => {
+        osc.disconnect();
+        g.disconnect();
+      };
+      osc.start(t);
+      osc.stop(t + 0.38);
+    });
+  }
+
+  public playWinchTick(): void {
+    if (!this.ctx || !this.exteriorSfxBus || this.mix.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(165, now);
+    osc.frequency.exponentialRampToValueAtTime(92, now + 0.06);
+    g.gain.setValueAtTime(0.055, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+    osc.connect(g);
+    g.connect(this.exteriorSfxBus);
+    osc.onended = () => {
+      osc.disconnect();
+      g.disconnect();
+    };
+    osc.start(now);
+    osc.stop(now + 0.08);
+  }
+
+  public playCameraShutter(): void {
+    if (!this.ctx || !this.interiorSfxBus || this.mix.muted) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.pinkNoiseBuf;
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 1800;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.14, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    src.connect(hp);
+    hp.connect(g);
+    g.connect(this.interiorSfxBus);
+    src.onended = () => {
+      src.disconnect();
+      hp.disconnect();
+      g.disconnect();
+    };
+    src.start(now);
+    src.stop(now + 0.085);
+  }
+
+  private scheduleTeaShopRadio(
+    dt: number,
+    cx: number,
+    cz: number,
+    radioPos?: { x: number; y: number; z: number }
+  ): void {
+    if (!radioPos || !this.ctx || !this.envCabinFilter || this.mix.muted) return;
+    const d = Math.hypot(radioPos.x - cx, radioPos.z - cz);
+    if (d > 42) return;
+    this.radioNoteTimer -= dt;
+    if (this.radioNoteTimer > 0) return;
+
+    // Gentle original Mohanam-style pentatonic melody (D4 E4 F#4 A4 B4 D5) for a warm Kerala tea-shop radio feel
+    const melody = [
+      293.66, 329.63, 369.99, 440.0, 369.99, 329.63, 293.66, 0,
+      369.99, 440.0, 493.88, 587.33, 493.88, 440.0, 369.99, 0,
+      440.0, 493.88, 440.0, 369.99, 329.63, 369.99, 293.66, 0,
+    ];
+    const freq = melody[this.radioNoteIdx % melody.length];
+    const isPhraseEnd = this.radioNoteIdx % 8 === 7;
+    this.radioNoteIdx = (this.radioNoteIdx + 1) % melody.length;
+    this.radioNoteTimer = isPhraseEnd ? 0.65 : 0.42 + Math.random() * 0.06;
+    if (freq <= 0) return;
+
+    const now = this.ctx.currentTime;
+    const panner = this.createPanner(this.ctx, radioPos.x, radioPos.y, radioPos.z, 3.2, 42);
+    // Warm vintage transistor radio bandpass coloration
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 1150;
+    bp.Q.value = 0.85;
+    panner.connect(bp);
+    bp.connect(this.envCabinFilter);
+
+    const osc = this.ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now);
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.055, now + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
+    osc.connect(g);
+    g.connect(panner);
+    osc.onended = () => {
+      osc.disconnect();
+      g.disconnect();
+      panner.disconnect();
+      bp.disconnect();
+    };
+    osc.start(now);
+    osc.stop(now + 0.52);
+  }
+
+  private scheduleBirds(
+    dt: number,
+    biome: BiomeType,
+    x: number,
+    y: number,
+    z: number,
+    dawnFactor = 0,
+    nightFactor = 0,
+    rainIntensity = 0
+  ): void {
+    if (!this.ctx || !this.envCabinFilter || this.mix.muted) return;
+    if (nightFactor > 0.72 || rainIntensity > 0.6) return; // quiet at deep night or heavy monsoon
     this.birdTimer -= dt;
     if (this.birdTimer > 0) return;
-    const density = biome === 'shola' ? 0.85 : biome === 'banana' ? 0.72 : biome === 'tea' ? 0.65 : 0.25;
-    this.birdTimer = (1.8 + Math.random() * 4.5) / density;
-    if (Math.random() > density) return;
+    const baseDensity = biome === 'shola' ? 0.85 : biome === 'banana' ? 0.72 : biome === 'tea' ? 0.65 : 0.25;
+    const timeBoost = 0.7 + dawnFactor * 1.45 - nightFactor * 0.6;
+    const density = Math.max(0.15, baseDensity * timeBoost * (1 - rainIntensity * 0.7));
+    this.birdTimer = (1.6 + Math.random() * 4.2) / density;
+    if (Math.random() > Math.min(1, density)) return;
 
     const ang = Math.random() * Math.PI * 2;
     const dist = 12 + Math.random() * 28;
@@ -1129,11 +1402,12 @@ export class OffroadAudioEngine {
     }
   }
 
-  private scheduleFrogs(dt: number, cx: number, cz: number): void {
+  private scheduleFrogs(dt: number, cx: number, cz: number, nightFactor = 0, rainIntensity = 0): void {
     if (!this.ctx || !this.envCabinFilter || this.mix.muted) return;
     this.frogTimer -= dt;
     if (this.frogTimer > 0) return;
-    this.frogTimer = 2.2 + Math.random() * 4.4;
+    const frogBoost = 1 + nightFactor * 1.15 + rainIntensity * 1.05;
+    this.frogTimer = (2.6 + Math.random() * 4.4) / frogBoost;
 
     let closest = this.streamSources[0];
     let bestD = Infinity;
@@ -1324,10 +1598,16 @@ export class OffroadAudioEngine {
       this.windGain?.gain.setTargetAtTime(windLevel, now, 0.25);
     }
 
+    const nightFactor = params.nightFactor ?? 0;
+    const dawnFactor = params.dawnFactor ?? 0;
+    const wfBoost = params.waterfallBoost ?? 0;
+    const rain = Math.max(0, Math.min(1, params.rainIntensity));
+
     const insectBiome = params.biome === 'banana' ? 1.0 : params.biome === 'shola' ? 0.88 : params.biome === 'tea' ? 0.55 : 0.08;
+    const insectNightBoost = 0.65 + nightFactor * 1.45;
     const insectPulse = 0.72 + 0.28 * Math.sin(this.envPhase * 0.62);
-    const insectLevel = 0.016 * insectBiome * insectPulse;
-    this.insectFilter?.frequency.setTargetAtTime(4400 + Math.sin(this.envPhase * 0.23) * 650, now, 0.2);
+    const insectLevel = 0.016 * insectBiome * insectPulse * insectNightBoost * (1 - rain * 0.45);
+    this.insectFilter?.frequency.setTargetAtTime(4200 + Math.sin(this.envPhase * 0.23) * 650, now, 0.2);
     const bufIns = this.bufferLoops.env_insects;
     if (bufIns) {
       bufIns.gain.gain.setTargetAtTime(insectLevel * 4.0, now, 0.2);
@@ -1336,31 +1616,31 @@ export class OffroadAudioEngine {
       this.insectGain?.gain.setTargetAtTime(insectLevel, now, 0.25);
     }
 
-    const rain = Math.max(0, Math.min(1, params.rainIntensity));
     const bufRain = this.bufferLoops.env_rain;
     if (bufRain) {
-      bufRain.gain.gain.setTargetAtTime(rain * 0.42, now, 0.25);
+      bufRain.gain.gain.setTargetAtTime(rain * 0.48, now, 0.25);
       this.rainGain?.gain.setTargetAtTime(0, now, 0.2);
     } else {
-      this.rainGain?.gain.setTargetAtTime(rain * 0.14, now, 0.25);
+      this.rainGain?.gain.setTargetAtTime(rain * 0.22, now, 0.25);
     }
 
-    // Proximity gains for 3D streams & waterfalls
+    // Proximity gains for 3D streams & rain-boosted waterfalls
     for (const s of this.streamSources) {
       const d = Math.hypot(s.x - params.cameraX, s.z - params.cameraZ);
       const prox = Math.max(0, 1 - Math.max(0, d - 10) / 68);
-      s.gain.gain.setTargetAtTime(prox * prox * 0.9, now, 0.12);
+      s.gain.gain.setTargetAtTime(prox * prox * (0.9 + wfBoost * 0.45), now, 0.12);
     }
     for (const wf of this.waterfallSources) {
       const d = Math.hypot(wf.x - params.cameraX, wf.z - params.cameraZ);
-      const prox = Math.max(0, 1 - Math.max(0, d - 14) / 96);
-      wf.gain.gain.setTargetAtTime(prox * prox * 1.0, now, 0.14);
+      const prox = Math.max(0, 1 - Math.max(0, d - 14) / 108);
+      wf.gain.gain.setTargetAtTime(prox * prox * (1.0 + wfBoost * 0.65), now, 0.14);
     }
 
-    // Non-looping organic wildlife & village cues
-    this.scheduleBirds(dt, params.biome, params.cameraX, params.cameraY, params.cameraZ);
-    this.scheduleFrogs(dt, params.cameraX, params.cameraZ);
+    // Non-looping organic wildlife, village & summit tea-shop radio cues
+    this.scheduleBirds(dt, params.biome, params.cameraX, params.cameraY, params.cameraZ, dawnFactor, nightFactor, rain);
+    this.scheduleFrogs(dt, params.cameraX, params.cameraZ, nightFactor, rain);
     this.scheduleVillageSounds(dt, params.cameraX, params.cameraZ);
+    this.scheduleTeaShopRadio(dt, params.cameraX, params.cameraZ, params.radioWorldPos);
 
     // Silence vehicle-specific layers outside Play
     if (!params.playing) {
@@ -1376,11 +1656,12 @@ export class OffroadAudioEngine {
       this.playHandbrake(params.handbrake);
     }
 
-    // Wiper sweep sync (triggers softly at sweep reversal)
-    if (params.wipersOn) {
+    // Wiper sweep sync (distinct dry rubber scrape vs smooth wet whoosh!)
+    if (params.wipersOn || params.washerActive) {
       const dir = Math.cos(params.wiperPhase) >= 0 ? 1 : -1;
       if (this.lastWiperDir !== 0 && dir !== this.lastWiperDir) {
-        this.playWiperSweep();
+        const dry = !params.washerActive && params.rainIntensity < 0.08;
+        this.playWiperSweep(dry);
       }
       this.lastWiperDir = dir;
     } else {

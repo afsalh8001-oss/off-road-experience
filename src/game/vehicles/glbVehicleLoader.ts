@@ -13,6 +13,8 @@ import { createCompact4x4, type VehicleRig } from './compact4x4';
 
 export type NodeMaterialRole =
   | 'remove_brand'
+  | 'plate'
+  | 'chrome'
   | 'glass'
   | 'mirror'
   | 'headlight'
@@ -26,14 +28,26 @@ export type NodeMaterialRole =
 
 export type WheelSlot = 'fl' | 'fr' | 'rl' | 'rr' | 'spare';
 
+// Matches brand logos/badges including "LOGO UAZ" and "UAZ-2924 50 year" anniversary badges
+// while intentionally NOT matching structural body nodes like "UAZ_2924_Body" or "uaz_chassis".
 const BRAND_PATTERN =
-  /\b(logo|badge|emblem|brand|wordmark|lettering|monogram|insignia|decal|plate[_ -]?text|mahindra|thar|jeep|suzuki|jimny|wrangler)\b|(logo|badge|emblem|brand|mahindra|thar|jeep|plate_text)/i;
+  /\b(logo|badge|emblem|brand|wordmark|lettering|monogram|insignia|decal|plate[_ -]?text|mahindra|thar|jeep|suzuki|jimny|wrangler|anniversary)\b|(logo|badge|emblem|brand|mahindra|thar|jeep|plate_text|50[\s_-]?year|logo[\s_-]?uaz|uaz[\s_-]?logo|uaz[\s_-]?2924.*(badge|logo|emblem|decal|text|50|year))/i;
+
+const LICENSE_PLATE_PATTERN =
+  /(number[\s_-]?plate|number[\s_-]?10|license[\s_-]?plate|reg[\s_-]?plate|gosnomer|\bplate\b)/i;
+
+const GAUGE_CLUSTER_TEX_PATTERN =
+  /(screenshot|topdetal|dashboard[\s_-]?meter|gauge[\s_-]?face|speedo[\s_-]?tex|cluster[\s_-]?img)/i;
 
 export function classifyVehicleNodeName(rawName: string): NodeMaterialRole {
   const n = rawName.toLowerCase();
   if (BRAND_PATTERN.test(n)) return 'remove_brand';
+  if (LICENSE_PLATE_PATTERN.test(n) && !/plate[_ -]?text|skid[\s_-]?plate|number[\s_-]?bracket/i.test(n)) {
+    return 'plate';
+  }
   if (/mirror/.test(n) && /glass|lens|face/.test(n)) return 'mirror';
-  if (/head[\s_-]?light|drl|fog[\s_-]?lamp|lamp[\s_-]?front/.test(n)) return 'headlight';
+  if (/chrome|chromed|stainless|nickel|exhaust[\s_-]?tip/.test(n)) return 'chrome';
+  if (/head[\s_-]?light|drl|fog[\s_-]?lamp|lamp[\s_-]?front|^light$/i.test(n)) return 'headlight';
   if (/tail[\s_-]?light|brake[\s_-]?light|rear[\s_-]?lamp|stop[\s_-]?lamp/.test(n)) return 'taillight';
   if (/glass|window|windshield|windscreen|glazing/.test(n)) return 'glass';
   if (/tyre|tire|rubber|tread|sidewall/.test(n)) return 'tyre';
@@ -50,6 +64,16 @@ export function classifyVehicleNodeName(rawName: string): NodeMaterialRole {
   return 'paint';
 }
 
+export function isLicensePlateName(rawName: string, materialName = ''): boolean {
+  const combined = `${rawName} ${materialName}`.toLowerCase();
+  if (/skid[\s_-]?plate|plate[_ -]?text/i.test(combined)) return false;
+  return LICENSE_PLATE_PATTERN.test(combined);
+}
+
+export function isGaugeClusterTextureName(rawName: string): boolean {
+  return GAUGE_CLUSTER_TEX_PATTERN.test(rawName.toLowerCase());
+}
+
 export function detectWheelSlotFromName(rawName: string): WheelSlot | 'generic' | null {
   const n = rawName.toLowerCase();
   if (!/(wheel|tyre|tire|rim|alloy)/.test(n)) return null;
@@ -63,6 +87,22 @@ export function detectWheelSlotFromName(rawName: string): WheelSlot | 'generic' 
   if (rear && left) return 'rl';
   if (rear && right) return 'rr';
   return 'generic';
+}
+
+export function detectDoorSideFromName(rawName: string): 'left' | 'right' | null {
+  const n = rawName.toLowerCase();
+  if (!/door/.test(n)) return null;
+  if (/(card|panel|handle|hinge|glass|window|mirror|seal|lock|knob|rear|back|tailgate|cargo|trunk)/.test(n)) {
+    return null;
+  }
+  if (/(left|\bfl\b|[_-]l[_-]?|driver[_-]?l|pass.*l)/.test(n)) return 'left';
+  if (/(right|\bfr\b|[_-]r[_-]?|driver[_-]?r)/.test(n)) return 'right';
+  return null;
+}
+
+export function isWiperName(rawName: string): boolean {
+  const n = rawName.toLowerCase();
+  return /wiper/.test(n) && !/(motor|washer|fluid|switch|stalk)/.test(n);
 }
 
 export function isSteeringWheelName(rawName: string): boolean {
@@ -82,16 +122,213 @@ export function computeFitTransform(size: { x: number; y: number; z: number }): 
   // Orient the longest horizontal axis forward along +Z
   const rotateY = size.x > size.z * 1.08 ? Math.PI / 2 : 0;
   const rawLength = rotateY === 0 ? size.z : size.x;
-  const targetLength = WHEELBASE * 1.58; // ~3.98m compact 2-door 4x4
+  const targetLength = WHEELBASE * 1.58; // ~3.98m compact 2-door 4x4 wheelbase target
   const scale = rawLength > 0.001 ? targetLength / rawLength : 1;
   return { rotateY, scale };
 }
 
-function smoothGeometry(raw: THREE.BufferGeometry): THREE.BufferGeometry {
+/**
+ * Generates a crisp embossed license plate texture displaying "OFF ROAD".
+ * `flipX = true` compensates for mirrored UVs like the UAZ Number_10 plate texture.
+ */
+export function createOffRoadPlateTexture(flipX = true): THREE.CanvasTexture {
+  const W = 512;
+  const H = 128;
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext('2d')!;
+
+  if (flipX) {
+    ctx.translate(W, 0);
+    ctx.scale(-1, 1);
+  }
+
+  // Brushed off-white aluminum backing
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#f4f5f1');
+  bg.addColorStop(1, '#dfe3dc');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Outer black pressed bezel border
+  ctx.strokeStyle = '#181b1a';
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.roundRect(7, 7, W - 14, H - 14, 14);
+  ctx.stroke();
+
+  // Inner embossed highlight line
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(16, 16, W - 32, H - 32, 10);
+  ctx.stroke();
+
+  // Mounting rivets
+  for (const rx of [32, W - 32]) {
+    ctx.fillStyle = '#9ea4a0';
+    ctx.beginPath();
+    ctx.arc(rx, H * 0.5, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#4e5451';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  // Left amber expedition stripe
+  ctx.fillStyle = '#d17b28';
+  ctx.fillRect(46, 20, 12, H - 40);
+
+  // Bold embossed "OFF ROAD" text
+  ctx.font = '900 68px "Arial Black", Impact, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  ctx.fillText('OFF ROAD', W * 0.52 + 2, H * 0.52 + 3);
+  ctx.fillStyle = '#141817';
+  ctx.fillText('OFF ROAD', W * 0.52, H * 0.52);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Downscales oversized embedded GLB textures in-place on an offscreen canvas so VRAM
+ * and shader bandwidth stay crisp without unnecessary 2K–4K texture stalls.
+ */
+function compressTextureInPlace(
+  tex: THREE.Texture | null | undefined,
+  maxSize: number,
+  anisotropy: number
+): boolean {
+  if (!tex || typeof document === 'undefined') return false;
+  const img = tex.image as
+    | HTMLImageElement
+    | HTMLCanvasElement
+    | ImageBitmap
+    | { width?: number; height?: number }
+    | null;
+  if (!img || typeof img.width !== 'number' || typeof img.height !== 'number') return false;
+  if (img.width <= maxSize && img.height <= maxSize) {
+    tex.anisotropy = Math.min(tex.anisotropy || anisotropy, anisotropy);
+    return false;
+  }
+
+  const ratio = Math.min(maxSize / img.width, maxSize / img.height);
+  const nw = Math.max(64, Math.round(img.width * ratio));
+  const nh = Math.max(64, Math.round(img.height * ratio));
   try {
-    const pos = raw.getAttribute('position');
-    if (!pos || pos.count < 3) return raw;
-    // Clone without normals so mergeVertices welds coincident hard-edge vertices smoothly
+    const canvas = document.createElement('canvas');
+    canvas.width = nw;
+    canvas.height = nh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return false;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img as CanvasImageSource, 0, 0, nw, nh);
+    tex.image = canvas;
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = Math.min(4, anisotropy);
+    tex.needsUpdate = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fast O(N) spatial-grid vertex-clustering decimator for building low-detail proxy meshes
+ * used during shadow map and live mirror rendering (keeps full geometry untouched for main view).
+ */
+export function simplifyGeometryGrid(
+  raw: THREE.BufferGeometry,
+  gridSteps = 22
+): THREE.BufferGeometry {
+  const src = raw.index ? raw.toNonIndexed() : raw;
+  const pos = src.getAttribute('position');
+  if (!pos || pos.count < 12) {
+    if (src !== raw) src.dispose();
+    return raw.clone();
+  }
+
+  raw.computeBoundingBox();
+  const box = raw.boundingBox;
+  if (!box) {
+    if (src !== raw) src.dispose();
+    return raw.clone();
+  }
+
+  const sizeX = Math.max(1e-4, box.max.x - box.min.x);
+  const sizeY = Math.max(1e-4, box.max.y - box.min.y);
+  const sizeZ = Math.max(1e-4, box.max.z - box.min.z);
+  const steps = Math.max(6, Math.round(gridSteps));
+
+  const cellKey = (x: number, y: number, z: number) => {
+    const ix = Math.min(steps, Math.max(0, Math.floor(((x - box.min.x) / sizeX) * steps)));
+    const iy = Math.min(steps, Math.max(0, Math.floor(((y - box.min.y) / sizeY) * steps)));
+    const iz = Math.min(steps, Math.max(0, Math.floor(((z - box.min.z) / sizeZ) * steps)));
+    return (ix << 20) | (iy << 10) | iz;
+  };
+
+  // Pass 1: average positions per occupied spatial cell
+  const sums = new Map<number, [number, number, number, number]>();
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const k = cellKey(x, y, z);
+    const acc = sums.get(k);
+    if (acc) {
+      acc[0] += x;
+      acc[1] += y;
+      acc[2] += z;
+      acc[3] += 1;
+    } else {
+      sums.set(k, [x, y, z, 1]);
+    }
+  }
+
+  const outPos: number[] = [];
+  for (let i = 0; i < pos.count; i += 3) {
+    const k0 = cellKey(pos.getX(i), pos.getY(i), pos.getZ(i));
+    const k1 = cellKey(pos.getX(i + 1), pos.getY(i + 1), pos.getZ(i + 1));
+    const k2 = cellKey(pos.getX(i + 2), pos.getY(i + 2), pos.getZ(i + 2));
+    // Drop degenerate triangles collapsed by clustering
+    if (k0 === k1 || k1 === k2 || k0 === k2) continue;
+
+    const a = sums.get(k0)!;
+    const b = sums.get(k1)!;
+    const c = sums.get(k2)!;
+    outPos.push(
+      a[0] / a[3], a[1] / a[3], a[2] / a[3],
+      b[0] / b[3], b[1] / b[3], b[2] / b[3],
+      c[0] / c[3], c[1] / c[3], c[2] / c[3]
+    );
+  }
+
+  if (src !== raw) src.dispose();
+
+  if (outPos.length < 9) {
+    return raw.clone();
+  }
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+  out.computeVertexNormals();
+  return out;
+}
+
+function smoothGeometryIfLowPoly(raw: THREE.BufferGeometry): THREE.BufferGeometry {
+  const pos = raw.getAttribute('position');
+  // Skip expensive weld pass on very high-poly models (>25k vertices) to keep load instant
+  if (!pos || pos.count < 3 || pos.count > 25000) return raw;
+  try {
     const temp = raw.clone();
     temp.deleteAttribute('normal');
     const welded = mergeVertices(temp, 1e-4);
@@ -105,12 +342,23 @@ function smoothGeometry(raw: THREE.BufferGeometry): THREE.BufferGeometry {
   }
 }
 
-// Wrap an object inside a clean pivot group located at its own bounding-box center
-function repivotToCenter(obj: THREE.Object3D): THREE.Group {
+// Wrap an object inside a clean pivot group located at a chosen local point (default: bounding box center)
+function repivotToAnchor(
+  obj: THREE.Object3D,
+  mode: 'center' | 'hinge_front_left' | 'hinge_front_right' | 'bottom_center' = 'center'
+): THREE.Group {
   obj.updateWorldMatrix(true, false);
   const box = new THREE.Box3().setFromObject(obj);
-  const centerWorld = new THREE.Vector3();
-  box.getCenter(centerWorld);
+  const anchorWorld = new THREE.Vector3();
+  box.getCenter(anchorWorld);
+
+  if (mode === 'hinge_front_left') {
+    anchorWorld.set(box.max.x, anchorWorld.y, box.max.z);
+  } else if (mode === 'hinge_front_right') {
+    anchorWorld.set(box.min.x, anchorWorld.y, box.max.z);
+  } else if (mode === 'bottom_center') {
+    anchorWorld.y = box.min.y;
+  }
 
   const parent = obj.parent;
   if (!parent) {
@@ -118,10 +366,10 @@ function repivotToCenter(obj: THREE.Object3D): THREE.Group {
     pivot.add(obj);
     return pivot;
   }
-  const centerLocal = parent.worldToLocal(centerWorld.clone());
+  const anchorLocal = parent.worldToLocal(anchorWorld.clone());
   const pivot = new THREE.Group();
   pivot.name = `${obj.name || 'part'}_pivot`;
-  pivot.position.copy(centerLocal);
+  pivot.position.copy(anchorLocal);
   parent.add(pivot);
   pivot.attach(obj);
   return pivot;
@@ -165,7 +413,6 @@ function splitMergedWheelMesh(
     c.fromBufferAttribute(pos, i + 2).applyMatrix4(mesh.matrixWorld);
     triCenter.copy(a).add(b).add(c).multiplyScalar(1 / 3);
 
-    // Detect rear-tailgate spare wheel by height + rearward Z
     let slot: WheelSlot;
     if (triCenter.z < vCenter.z - vSize.z * 0.36 && triCenter.y > vCenter.y) {
       slot = 'spare';
@@ -209,7 +456,7 @@ function splitMergedWheelMesh(
     subMesh.matrix.copy(mesh.matrix);
     subMesh.matrix.decompose(subMesh.position, subMesh.quaternion, subMesh.scale);
     parent.add(subMesh);
-    out[slot] = repivotToCenter(subMesh);
+    out[slot] = repivotToAnchor(subMesh, 'center');
   }
   mesh.visible = false;
   return out;
@@ -219,8 +466,14 @@ export interface GlbLoadResult {
   rig: VehicleRig;
   summary: {
     meshes: number;
+    fullTriangles: number;
+    proxyTriangles: number;
+    compressedTextures: number;
     removedBrandNodes: number;
+    replacedPlates: number;
     detectedWheels: number;
+    detectedDoors: number;
+    detectedWipers: number;
     hasSteeringWheel: boolean;
     hasGearLever: boolean;
   };
@@ -246,8 +499,8 @@ export async function loadGlbVehicleRig(
     if (objectUrl) URL.revokeObjectURL(objectUrl);
   }
 
-  // Start from the procedural vehicle rig so gauges, pedals, wipers, headlights, contact shadow,
-  // cameras, exhaust anchor, and missing interior controls always remain fully functional
+  // Keep our procedural vehicle's working digital OLED cluster, reverse cam touchscreen,
+  // animated RHD steering wheel, levers, stalks, pedals, IK arms/hands, headlights & mirrors
   const baseRig = createCompact4x4(textures, isSoftwareGl, initialPaint);
   const paintSpec = PAINT_COLORS.find((p) => p.id === initialPaint) ?? PAINT_COLORS[0];
 
@@ -256,102 +509,57 @@ export async function loadGlbVehicleRig(
     disposables.push(m);
     return m;
   };
+  const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
+    disposables.push(g);
+    return g;
+  };
 
-  // Distinct PBR material library mapped cleanly by node name
-  const bodyPaint = trackMat(
+  // Crisp procedural "OFF ROAD" license plate texture (flipX compensates for mirrored Number_10 UVs)
+  const offRoadPlateTex = createOffRoadPlateTexture(true);
+  disposables.push(offRoadPlateTex);
+  const offRoadPlateMat = trackMat(
+    new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: offRoadPlateTex,
+      roughness: 0.48,
+      metalness: 0.25,
+      envMapIntensity: 0.45,
+    })
+  );
+
+  // Materials tracked for paint / glass / chrome environment map updates
+  const paintMats: THREE.MeshPhysicalMaterial[] = [];
+  const glassMats: THREE.MeshPhysicalMaterial[] = [];
+  const chromeMats: THREE.MeshPhysicalMaterial[] = [];
+
+  const bodyPaintFallback = trackMat(
     new THREE.MeshPhysicalMaterial({
       color: paintSpec.bodyHex,
-      metalness: 0.72,
-      roughness: 0.24,
+      metalness: 0.65,
+      roughness: 0.26,
       clearcoat: 1.0,
-      clearcoatRoughness: 0.08,
+      clearcoatRoughness: 0.09,
       clearcoatNormalMap: textures.flakeNormal,
       clearcoatNormalScale: new THREE.Vector2(0.18, 0.18),
-      envMapIntensity: 1.45,
-    })
-  );
-  const hardTopPaint = trackMat(
-    new THREE.MeshPhysicalMaterial({
-      color: paintSpec.roofHex,
-      metalness: 0.08,
-      roughness: 0.56,
-      clearcoat: 0.15,
-      envMapIntensity: 0.7,
-    })
-  );
-  const blackPlastic = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x1a1d1f,
-      metalness: 0.05,
-      roughness: 0.78,
-    })
-  );
-  const rubberTyre = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x19191a,
-      map: textures.tyreAlbedo,
-      bumpMap: textures.tyreBump,
-      bumpScale: 0.03,
-      metalness: 0.02,
-      roughness: 0.9,
-    })
-  );
-  const metalRim = trackMat(
-    new THREE.MeshPhysicalMaterial({
-      color: 0x8f6b3c, // bronze satin metal rim
-      metalness: 0.88,
-      roughness: 0.28,
       envMapIntensity: 1.35,
     })
   );
-  const tintedGlass = trackMat(
-    new THREE.MeshPhysicalMaterial({
-      color: 0x1d2b2e,
-      metalness: 0.05,
-      roughness: 0.06,
-      transmission: isSoftwareGl ? 0 : 0.42,
-      transparent: true,
-      opacity: isSoftwareGl ? 0.34 : 0.62,
-      envMapIntensity: 1.5,
-    })
-  );
-  const fabricSeat = trackMat(
+  paintMats.push(bodyPaintFallback);
+
+  const proxyMat = trackMat(
     new THREE.MeshStandardMaterial({
-      color: 0x1d1e20,
-      metalness: 0.02,
-      roughness: 0.92,
-    })
-  );
-  const mirrorMat = trackMat(
-    new THREE.MeshPhysicalMaterial({
-      color: 0xdce6ec,
-      metalness: 0.98,
-      roughness: 0.04,
-      envMapIntensity: 1.7,
-    })
-  );
-  const headlightMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xfff7e2,
-      emissive: 0xffe4ad,
-      emissiveIntensity: 3.0,
-      roughness: 0.14,
-      metalness: 0.1,
-    })
-  );
-  const taillightMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0x9b1818,
-      emissive: 0xd6241d,
-      emissiveIntensity: 1.8,
-      roughness: 0.22,
+      color: 0x3b4440,
+      roughness: 0.72,
+      metalness: 0.2,
+      colorWrite: false,
+      depthWrite: false,
     })
   );
 
   const modelRoot = gltf.scene;
   modelRoot.updateWorldMatrix(true, true);
 
-  // 1. Scale & orient the raw GLB to fit existing vehicle physics
+  // 1. Scale & orient the raw GLB to fit existing physics wheelbase & ground contact
   const rawBox = new THREE.Box3().setFromObject(modelRoot);
   const rawSize = new THREE.Vector3();
   const rawCenter = new THREE.Vector3();
@@ -367,15 +575,146 @@ export async function loadGlbVehicleRig(
   fittedGroup.add(modelRoot);
   fittedGroup.updateWorldMatrix(true, true);
 
-  // Seat bottom of fitted GLB tyres at the exact physics ground height (-0.615 local Y)
   const fittedBox = new THREE.Box3().setFromObject(fittedGroup);
   fittedGroup.position.y -= fittedBox.min.y + 0.615;
   fittedGroup.updateWorldMatrix(true, true);
   fittedBox.setFromObject(fittedGroup);
 
-  // 2. Traverse meshes: strip brand text/logos, smooth blocky normals, assign PBR materials by node name
+  const fittedSize = new THREE.Vector3();
+  fittedBox.getSize(fittedSize);
+
+  // Low-detail proxy hierarchy casts sun shadows (invisible to main camera via colorWrite=false)
+  // and swaps in visibly for live mirror / reverse camera renders
+  const proxyGroup = new THREE.Group();
+  proxyGroup.name = 'glb_vehicle_lowpoly_proxy';
+  proxyGroup.visible = true;
+
+  // Compress textures & tune cloned GLB PBR materials so original maps stay intact while
+  // paint, glass, and chrome reflect the environment realistically
+  const seenTextures = new Set<THREE.Texture>();
+  let compressedTextures = 0;
+  const maxTexColor = isSoftwareGl ? 512 : 2048;
+  const maxTexData = isSoftwareGl ? 256 : 1024;
+  const aniso = isSoftwareGl ? 1 : 16;
+
+  const enhanceGlbMaterial = (
+    rawMat: THREE.Material,
+    role: NodeMaterialRole,
+    meshName: string
+  ): THREE.Material => {
+    const matName = rawMat.name || '';
+    if (isLicensePlateName(meshName, matName)) {
+      return offRoadPlateMat;
+    }
+
+    const src = rawMat as THREE.MeshStandardMaterial;
+    const isStd = src instanceof THREE.MeshStandardMaterial;
+    if (isStd) {
+      for (const tex of [src.map, src.normalMap, src.emissiveMap]) {
+        if (tex && !seenTextures.has(tex)) {
+          seenTextures.add(tex);
+          if (compressTextureInPlace(tex, maxTexColor, aniso)) compressedTextures++;
+        }
+      }
+      for (const tex of [src.roughnessMap, src.metalnessMap, src.aoMap]) {
+        if (tex && !seenTextures.has(tex)) {
+          seenTextures.add(tex);
+          if (compressTextureInPlace(tex, maxTexData, aniso)) compressedTextures++;
+        }
+      }
+    }
+
+    const mLower = matName.toLowerCase();
+    const isPaintMat = role === 'paint' || role === 'hardtop' || /paint_body|paint_mod/i.test(mLower);
+    const isGlassMat = role === 'glass' || /windows_glass|glass/i.test(mLower);
+    const isChromeMat = role === 'chrome' || role === 'mirror' || role === 'rim' || /rim|chrome/i.test(mLower);
+    const isTireMat = role === 'tyre' || /tire|tyre/i.test(mLower);
+
+    if (isGlassMat) {
+      const glass = trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: isStd && src.color ? src.color.clone() : new THREE.Color(0x28383c),
+          map: isStd ? src.map : null,
+          roughnessMap: isStd ? src.roughnessMap : null,
+          roughness: 0.05,
+          metalness: 0.1,
+          ior: 1.5,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.04,
+          transparent: true,
+          opacity: isSoftwareGl ? 0.28 : 0.34,
+          depthWrite: false,
+          envMapIntensity: 1.5,
+        })
+      );
+      glassMats.push(glass);
+      return glass;
+    }
+
+    if (isPaintMat && isStd && src.map) {
+      const painted = trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: src.color.clone(),
+          map: src.map,
+          normalMap: src.normalMap,
+          normalScale: src.normalScale ? src.normalScale.clone() : new THREE.Vector2(0.8, 0.8),
+          roughnessMap: src.roughnessMap,
+          metalnessMap: src.metalnessMap,
+          aoMap: src.aoMap,
+          roughness: src.roughnessMap ? 1.0 : 0.28,
+          metalness: src.metalnessMap ? 0.85 : 0.55,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.09,
+          clearcoatNormalMap: textures.flakeNormal,
+          clearcoatNormalScale: new THREE.Vector2(0.14, 0.14),
+          envMapIntensity: 1.35,
+        })
+      );
+      paintMats.push(painted);
+      return painted;
+    }
+
+    if (isChromeMat && isStd) {
+      const chrome = trackMat(
+        new THREE.MeshPhysicalMaterial({
+          color: src.color.clone(),
+          map: src.map,
+          normalMap: src.normalMap,
+          roughnessMap: src.roughnessMap,
+          metalnessMap: src.metalnessMap,
+          metalness: Math.max(src.metalness, role === 'mirror' ? 0.96 : 0.9),
+          roughness: Math.min(src.roughness, role === 'mirror' ? 0.05 : 0.18),
+          clearcoat: role === 'mirror' ? 0.9 : 0.45,
+          clearcoatRoughness: 0.05,
+          envMapIntensity: 1.5,
+        })
+      );
+      chromeMats.push(chrome);
+      return chrome;
+    }
+
+    if (isTireMat && isStd) {
+      const tyre = trackMat(src.clone());
+      tyre.metalness = 0.0;
+      tyre.roughness = tyre.roughnessMap ? 1.0 : 0.9;
+      tyre.envMapIntensity = 0.0;
+      return tyre;
+    }
+
+    if (isStd && src.map) {
+      return rawMat;
+    }
+
+    return role === 'paint' ? bodyPaintFallback : rawMat;
+  };
+
+  // 2. Traverse meshes: strip badges, replace license plate, hide static gauge photo, build pivots & proxy
   let meshCount = 0;
+  let fullTriangles = 0;
+  let proxyTriangles = 0;
   let removedBrandNodes = 0;
+  let replacedPlates = 0;
+
   const toRemove: THREE.Object3D[] = [];
   const wheelMeshes: Record<WheelSlot, THREE.Group[]> = {
     fl: [],
@@ -384,6 +723,8 @@ export async function loadGlbVehicleRig(
     rr: [],
     spare: [],
   };
+  const doorPivots: Array<{ pivot: THREE.Group; side: 'left' | 'right' }> = [];
+  const wiperPivots: THREE.Group[] = [];
   let genericWheelMesh: THREE.Mesh | null = null;
   let glbSteeringPivot: THREE.Group | null = null;
   let glbGearLeverPivot: THREE.Group | null = null;
@@ -397,62 +738,85 @@ export async function loadGlbVehicleRig(
     }
     if (!(obj instanceof THREE.Mesh)) return;
     meshCount++;
-    obj.castShadow = true;
-    obj.receiveShadow = true;
+
+    const matName = Array.isArray(obj.material)
+      ? obj.material.map((m) => m.name).join(' ')
+      : obj.material?.name || '';
+
+    // Hide static Russian gauge cluster photo (replaced by our live digital OLED cluster)
+    if (isGaugeClusterTextureName(label) || isGaugeClusterTextureName(matName)) {
+      obj.visible = false;
+      removedBrandNodes++;
+      return;
+    }
+
     if (obj.geometry instanceof THREE.BufferGeometry) {
-      obj.geometry = smoothGeometry(obj.geometry);
+      obj.geometry = smoothGeometryIfLowPoly(obj.geometry);
+      const pos = obj.geometry.getAttribute('position');
+      const idx = obj.geometry.index;
+      const triCount = idx ? idx.count / 3 : pos ? pos.count / 3 : 0;
+      fullTriangles += triCount;
+
+      // Build decimated low-poly proxy mesh for large exterior shadow/mirror geometry only
+      const mBox = new THREE.Box3().setFromObject(obj);
+      const mSize = new THREE.Vector3();
+      mBox.getSize(mSize);
+      const diag = mSize.length();
+      if (triCount > 0 && diag > 0.35 && role !== 'glass' && role !== 'plate') {
+        const gridSteps = triCount > 15000 ? 18 : triCount > 4000 ? 22 : 28;
+        const simpleGeo = trackGeo(simplifyGeometryGrid(obj.geometry, gridSteps));
+        const pPos = simpleGeo.getAttribute('position');
+        proxyTriangles += pPos ? pPos.count / 3 : 0;
+
+        const pMesh = new THREE.Mesh(simpleGeo, proxyMat);
+        pMesh.castShadow = true;
+        pMesh.receiveShadow = false;
+        obj.updateWorldMatrix(true, false);
+        pMesh.matrix.copy(obj.matrixWorld);
+        pMesh.matrixAutoUpdate = false;
+        proxyGroup.add(pMesh);
+      }
     }
 
-    switch (role) {
-      case 'glass':
-        obj.material = tintedGlass;
-        break;
-      case 'mirror':
-        obj.material = mirrorMat;
-        break;
-      case 'headlight':
-        obj.material = headlightMat;
-        break;
-      case 'taillight':
-        obj.material = taillightMat;
-        break;
-      case 'tyre':
-        obj.material = rubberTyre;
-        break;
-      case 'rim':
-        obj.material = metalRim;
-        break;
-      case 'seat':
-        obj.material = fabricSeat;
-        break;
-      case 'hardtop':
-        obj.material = hardTopPaint;
-        break;
-      case 'plastic':
-        obj.material = blackPlastic;
-        break;
-      default:
-        obj.material = bodyPaint;
-        break;
+    // Full-detail mesh does NOT cast expensive 309k-tri shadows directly (proxy handles shadows!)
+    obj.castShadow = false;
+    obj.receiveShadow = true;
+
+    if (isLicensePlateName(label, matName) || role === 'plate') {
+      obj.material = offRoadPlateMat;
+      replacedPlates++;
+    } else if (Array.isArray(obj.material)) {
+      obj.material = obj.material.map((m) => enhanceGlbMaterial(m, role, label));
+    } else if (obj.material) {
+      obj.material = enhanceGlbMaterial(obj.material, role, label);
     }
 
-    const slot = detectWheelSlotFromName(label);
-    if (slot === 'generic') {
+    const wSlot = detectWheelSlotFromName(label);
+    if (wSlot === 'generic') {
       const mBox = new THREE.Box3().setFromObject(obj);
       const mSize = new THREE.Vector3();
       mBox.getSize(mSize);
       if (mSize.x > TRACK_WIDTH * 0.65 || mSize.z > WHEELBASE * 0.65) {
         genericWheelMesh = obj;
       }
-    } else if (slot) {
-      const pivot = repivotToCenter(obj);
-      wheelMeshes[slot].push(pivot);
+    } else if (wSlot) {
+      wheelMeshes[wSlot].push(repivotToAnchor(obj, 'center'));
+    }
+
+    const doorSide = detectDoorSideFromName(label);
+    if (doorSide) {
+      doorPivots.push({
+        pivot: repivotToAnchor(obj, doorSide === 'left' ? 'hinge_front_left' : 'hinge_front_right'),
+        side: doorSide,
+      });
+    } else if (isWiperName(label)) {
+      wiperPivots.push(repivotToAnchor(obj, 'bottom_center'));
     }
 
     if (!glbSteeringPivot && isSteeringWheelName(label)) {
-      glbSteeringPivot = repivotToCenter(obj);
+      glbSteeringPivot = repivotToAnchor(obj, 'center');
     } else if (!glbGearLeverPivot && isGearLeverName(label)) {
-      glbGearLeverPivot = repivotToCenter(obj);
+      glbGearLeverPivot = repivotToAnchor(obj, 'bottom_center');
     }
   });
 
@@ -462,7 +826,7 @@ export async function loadGlbVehicleRig(
     removedBrandNodes++;
   }
 
-  // If all wheels were merged into one mesh, split them by quadrant into FL/FR/RL/RR/spare pivots
+  // Split merged wheel mesh by quadrant if needed
   const foundNamedWheels =
     wheelMeshes.fl.length + wheelMeshes.fr.length + wheelMeshes.rl.length + wheelMeshes.rr.length;
   if (foundNamedWheels === 0 && genericWheelMesh) {
@@ -472,22 +836,27 @@ export async function loadGlbVehicleRig(
     }
   }
 
-  // Replace only the procedural exterior shell; keep existing gauges, pedals, wipers, camera anchors,
-  // headlights & controls cleanly mounted inside the GLB cabin where missing
+  // Position our procedural RHD cockpit controls cleanly inside the fitted GLB cabin (clear view above steering rim)
+  const cabinShiftZ = THREE.MathUtils.clamp(fittedSize.z * 0.04, -0.25, 0.25);
+  baseRig.cockpitCameraAnchor.position.set(-0.40, Math.max(1.385, fittedBox.max.y - 0.39), -0.19 + cabinShiftZ);
+
   const preservedRoots = new Set<THREE.Object3D>([
     baseRig.speedoNeedle,
     baseRig.tachoNeedle,
     baseRig.pedalClutch,
     baseRig.pedalBrake,
     baseRig.pedalThrottle,
-    baseRig.wiperLeft,
-    baseRig.wiperRight,
     baseRig.headlightBeams,
     baseRig.cockpitCameraAnchor,
     baseRig.exhaustTip,
     baseRig.transferLever,
     baseRig.handbrakeLever,
+    baseRig.driverHands,
   ]);
+  if (wiperPivots.length === 0) {
+    preservedRoots.add(baseRig.wiperLeft);
+    preservedRoots.add(baseRig.wiperRight);
+  }
   if (!glbSteeringPivot) preservedRoots.add(baseRig.steeringWheel);
   if (!glbGearLeverPivot) preservedRoots.add(baseRig.gearLever);
 
@@ -512,25 +881,42 @@ export async function loadGlbVehicleRig(
   for (const w of baseRig.wheels) {
     w.pivot.visible = false;
   }
+
+  // Mount full-detail GLB and low-detail shadow/mirror proxy on vehicle body
   baseRig.body.add(fittedGroup);
+  if (proxyGroup.children.length > 0) {
+    // Convert world-space baked matrices back to body-local
+    baseRig.body.updateMatrixWorld(true);
+    const invBody = baseRig.body.matrixWorld.clone().invert();
+    for (const child of proxyGroup.children) {
+      child.matrix.premultiply(invBody);
+    }
+    baseRig.body.add(proxyGroup);
+  }
 
   const detectedWheelCount =
     wheelMeshes.fl.length + wheelMeshes.fr.length + wheelMeshes.rl.length + wheelMeshes.rr.length;
 
   const setPaintColor = (id: PaintColorId) => {
     const spec = PAINT_COLORS.find((p) => p.id === id) ?? PAINT_COLORS[0];
-    bodyPaint.color.setHex(spec.bodyHex);
-    hardTopPaint.color.setHex(spec.roofHex);
+    for (const m of paintMats) {
+      m.color.setHex(spec.bodyHex);
+    }
     baseRig.setPaintColor(id);
   };
 
   const setEnvMap = (envMap: THREE.Texture | null) => {
-    bodyPaint.envMap = envMap;
-    hardTopPaint.envMap = envMap;
-    metalRim.envMap = envMap;
-    tintedGlass.envMap = envMap;
-    mirrorMat.envMap = envMap;
+    for (const m of paintMats) m.envMap = envMap;
+    for (const m of glassMats) m.envMap = envMap;
+    for (const m of chromeMats) m.envMap = envMap;
     baseRig.setEnvMap(envMap);
+  };
+
+  const setShadowMirrorProxyMode = (useProxy: boolean) => {
+    if (proxyGroup.children.length === 0) return;
+    fittedGroup.visible = !useProxy;
+    proxyMat.colorWrite = useProxy;
+    proxyMat.depthWrite = useProxy;
   };
 
   const wheelSlots: WheelSlot[] = ['fl', 'fr', 'rl', 'rr'];
@@ -538,9 +924,9 @@ export async function loadGlbVehicleRig(
 
   const updateFromState = (state: VehicleState, clearcoatFlake: boolean, isNightOrFog = false) => {
     baseRig.updateFromState(state, clearcoatFlake, isNightOrFog);
-    bodyPaint.clearcoatNormalScale.set(clearcoatFlake ? 0.18 : 0, clearcoatFlake ? 0.18 : 0);
-    headlightMat.emissiveIntensity = state.headlights ? (isNightOrFog ? 4.4 : 2.9) : 0.08;
-    taillightMat.emissiveIntensity = state.brakeSmoothed > 0.2 ? 3.8 : state.headlights ? 1.4 : 0.15;
+    for (const m of paintMats) {
+      m.clearcoatNormalScale.set(clearcoatFlake ? 0.14 : 0, clearcoatFlake ? 0.14 : 0);
+    }
 
     if (detectedWheelCount > 0) {
       for (let i = 0; i < 4; i++) {
@@ -553,6 +939,18 @@ export async function loadGlbVehicleRig(
         }
       }
     }
+
+    for (const d of doorPivots) {
+      d.pivot.rotation.y = d.side === 'left' ? -state.doorAngle : state.doorAngle;
+    }
+
+    if (wiperPivots.length > 0) {
+      const wSweep = state.wipers ? Math.abs(Math.sin(state.wiperPhase)) * 1.1 : 0;
+      for (const wp of wiperPivots) {
+        wp.rotation.z = -wSweep;
+      }
+    }
+
     if (glbSteeringPivot) {
       glbSteeringPivot.rotation.z = -state.steeringWheelAngle;
     }
@@ -564,13 +962,12 @@ export async function loadGlbVehicleRig(
   return {
     rig: {
       ...baseRig,
-      paintMaterials: [bodyPaint, hardTopPaint],
-      mirrorMaterials: [mirrorMat],
-      glassMaterial: tintedGlass,
-      headlightBulbs: headlightMat,
-      taillightMat,
+      paintMaterials: paintMats.length > 0 ? paintMats : baseRig.paintMaterials,
+      mirrorMaterials: chromeMats.length > 0 ? chromeMats : baseRig.mirrorMaterials,
+      glassMaterial: glassMats[0] ?? baseRig.glassMaterial,
       setPaintColor,
       setEnvMap,
+      setShadowMirrorProxyMode,
       updateFromState,
       dispose: () => {
         disposables.forEach((d) => d.dispose());
@@ -579,8 +976,14 @@ export async function loadGlbVehicleRig(
     },
     summary: {
       meshes: meshCount,
+      fullTriangles: Math.round(fullTriangles),
+      proxyTriangles: Math.round(proxyTriangles),
+      compressedTextures,
       removedBrandNodes,
+      replacedPlates,
       detectedWheels: detectedWheelCount,
+      detectedDoors: doorPivots.length,
+      detectedWipers: wiperPivots.length,
       hasSteeringWheel: Boolean(glbSteeringPivot),
       hasGearLever: Boolean(glbGearLeverPivot),
     },

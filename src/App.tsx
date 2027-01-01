@@ -3,8 +3,10 @@ import {
   OffroadGameEngine,
   type GamePhase,
   type HudSnapshot,
+  type PhotoFilterId,
   type ShowroomMode,
 } from './game/engine';
+import { createInitialProgress } from './game/progression';
 import {
   loadSettings,
   saveSettings,
@@ -15,8 +17,18 @@ import { LoadingScreen } from './components/LoadingScreen';
 import { MainMenu } from './components/MainMenu';
 import { ShowroomOverlay } from './components/ShowroomOverlay';
 import { HudOverlay } from './components/HudOverlay';
+import { PhotoModeOverlay } from './components/PhotoModeOverlay';
+import { SummitShopModal } from './components/SummitShopModal';
 import { SettingsModal } from './components/SettingsModal';
 import { PauseModal } from './components/PauseModal';
+
+const PHOTO_CSS_FILTER: Record<PhotoFilterId, string> = {
+  natural: 'none',
+  golden: 'sepia(0.28) saturate(1.28) contrast(1.06) brightness(1.04)',
+  monsoon: 'saturate(0.82) contrast(1.12) brightness(0.95) hue-rotate(8deg)',
+  vintage: 'sepia(0.45) contrast(1.05) brightness(0.96)',
+  bw: 'grayscale(1) contrast(1.16)',
+};
 
 const INITIAL_HUD: HudSnapshot = {
   speedKmh: 0,
@@ -29,7 +41,13 @@ const INITIAL_HUD: HudSnapshot = {
   lowRange: false,
   diffLock: false,
   headlights: true,
+  headlightMode: 'low',
+  passLight: false,
+  domeLight: false,
+  washerActive: false,
   wipers: false,
+  wiperMode: 'off',
+  handbrakeEngaged: true,
   doorsOpen: false,
   cameraMode: 'chase',
   fps: 60,
@@ -44,6 +62,30 @@ const INITIAL_HUD: HudSnapshot = {
   shiftActive: false,
   indicatorDir: 0,
   notice: null,
+  clockTime: '08:30',
+  clockDate: '31 Dec 2026',
+  skyPhaseLabel: 'Morning',
+  weatherPhase: 'clear',
+  weatherLabel: 'Clear',
+  fogLights: false,
+  coins: 0,
+  isWalking: false,
+  isSittingBench: false,
+  interactionPrompt: null,
+  nearSummitShop: false,
+  shopOpen: false,
+  cinematicTitle: null,
+  photoMode: false,
+  photoHour: 9,
+  photoFilter: 'natural',
+  activeMission: null,
+  activeMissionLabel: null,
+  trailTimeS: 0,
+  bestSummitTimeS: null,
+  damageScore: 100,
+  winchOwned: false,
+  winchActive: false,
+  progress: createInitialProgress(),
 };
 
 export default function App() {
@@ -97,11 +139,22 @@ export default function App() {
     engineRef.current?.setPaintColor(id);
   }, []);
 
+  const enterFullscreen = useCallback(() => {
+    try {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        void document.documentElement.requestFullscreen().catch(() => {});
+      }
+    } catch {
+      // Ignore fullscreen rejection in restricted iframes/browsers
+    }
+  }, []);
+
   const handleOpenShowroom = useCallback(() => {
     (document.activeElement as HTMLElement | null)?.blur();
+    enterFullscreen();
     setShowroomMode('exterior');
     applyPhase('showroom');
-  }, [applyPhase]);
+  }, [applyPhase, enterFullscreen]);
 
   const handleShowroomModeChange = useCallback((mode: ShowroomMode) => {
     setShowroomMode(mode);
@@ -176,6 +229,7 @@ export default function App() {
       if (phaseRef.current === 'title' && !settingsOpenRef.current) {
         if (e.code === 'Enter' || e.code === 'Space') {
           e.preventDefault();
+          enterFullscreen();
           applyPhase('playing');
         }
       } else if (phaseRef.current === 'showroom') {
@@ -193,12 +247,20 @@ export default function App() {
           engineRef.current?.toggleWipers();
         }
       } else if (phaseRef.current === 'playing') {
-        if (e.code === 'Escape' || e.code === 'KeyP') {
-          e.preventDefault();
-          applyPhase('paused');
+        if (e.code === 'Escape') {
+          if (engineRef.current?.isPhotoModeOpen()) {
+            e.preventDefault();
+            engineRef.current.setPhotoMode(false);
+          } else if (engineRef.current?.isShopPanelOpen()) {
+            e.preventDefault();
+            engineRef.current.setShopOpen(false);
+          } else {
+            e.preventDefault();
+            applyPhase('paused');
+          }
         }
       } else if (phaseRef.current === 'paused') {
-        if (e.code === 'Escape' || e.code === 'KeyP') {
+        if (e.code === 'Escape') {
           e.preventDefault();
           if (settingsOpenRef.current) {
             setSettingsOpen(false);
@@ -210,10 +272,11 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [applyPhase]);
+  }, [applyPhase, enterFullscreen]);
 
   const handlePlay = () => {
     (document.activeElement as HTMLElement | null)?.blur();
+    enterFullscreen();
     applyPhase('playing');
   };
 
@@ -242,7 +305,21 @@ export default function App() {
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#0e1512]">
       {/* Isolated WebGL2 canvas mount container */}
-      <div ref={mountRef} className="fixed inset-0 h-full w-full" data-testid="game-viewport" />
+      <div
+        ref={mountRef}
+        className="fixed inset-0 h-full w-full"
+        data-testid="game-viewport"
+        onClick={() => {
+          if (
+            (phaseRef.current === 'playing' || phaseRef.current === 'showroom') &&
+            !settingsOpenRef.current &&
+            !document.fullscreenElement
+          ) {
+            enterFullscreen();
+          }
+        }}
+        style={{ filter: hud.photoMode ? PHOTO_CSS_FILTER[hud.photoFilter] : 'none' }}
+      />
 
       {phase === 'loading' && (
         <LoadingScreen progress={loadProgress} label={loadLabel} />
@@ -278,14 +355,19 @@ export default function App() {
         />
       )}
 
-      {phase === 'playing' && (
+      {phase === 'playing' && !hud.photoMode && (
         <HudOverlay
           hud={hud}
           showFps={settings.showFps}
           muted={settings.muted}
           onToggleCamera={() => engineRef.current?.toggleCamera()}
           onToggleLights={() => engineRef.current?.toggleHeadlights()}
+          onToggleFogLights={() => engineRef.current?.toggleFogLights()}
+          onAdvanceSky={() => engineRef.current?.advanceSkyTime(2)}
           onToggleWipers={() => engineRef.current?.toggleWipers()}
+          onTriggerWasher={() => engineRef.current?.triggerWasher()}
+          onToggleDomeLight={() => engineRef.current?.toggleDomeLight()}
+          onToggleHandbrake={() => engineRef.current?.toggleHandbrake()}
           onToggleLowRange={() => engineRef.current?.toggleLowRange()}
           onToggleDiffLock={() => engineRef.current?.toggleDiffLocks()}
           onToggleMute={handleToggleMute}
@@ -295,6 +377,33 @@ export default function App() {
           onIgnitionRelease={() => engineRef.current?.releaseIgnition()}
           onShiftGear={(delta) => engineRef.current?.shiftGear(delta)}
           onTouchInput={(p) => engineRef.current?.setTouchInput(p)}
+          onOpenPhotoMode={() => engineRef.current?.setPhotoMode(true)}
+          onToggleShop={() => engineRef.current?.setShopOpen(!hud.shopOpen)}
+          onTriggerWinch={() => engineRef.current?.triggerWinch()}
+          onToggleWalking={() => engineRef.current?.toggleWalking()}
+          onInteract={() => engineRef.current?.triggerTeaInteraction()}
+          onSkipCinematic={() => engineRef.current?.skipCinematic()}
+        />
+      )}
+
+      {phase === 'playing' && hud.photoMode && (
+        <PhotoModeOverlay
+          photoHour={hud.photoHour}
+          photoFilter={hud.photoFilter}
+          onHourChange={(h) => engineRef.current?.setPhotoHour(h)}
+          onFilterChange={(f) => engineRef.current?.setPhotoFilter(f)}
+          onCapture={() => engineRef.current?.capturePhotoPng()}
+          onClose={() => engineRef.current?.setPhotoMode(false)}
+        />
+      )}
+
+      {phase === 'playing' && hud.shopOpen && !hud.photoMode && (
+        <SummitShopModal
+          progress={hud.progress}
+          onAcceptMission={(id) => engineRef.current?.acceptMission(id)}
+          onBuyUpgrade={(id) => engineRef.current?.buyUpgrade(id)}
+          onBuyChaya={() => engineRef.current?.triggerTeaInteraction()}
+          onClose={() => engineRef.current?.setShopOpen(false)}
         />
       )}
 

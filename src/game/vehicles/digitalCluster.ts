@@ -19,7 +19,7 @@ export interface BrushedMetalTextureSet {
  * Procedural linear-grain brushed aluminum / dark titanium texture set
  * for premium cockpit fascia trim, vent rings, rotary knobs & console accents.
  */
-export function createBrushedMetalTextureSet(anisotropy = 4): BrushedMetalTextureSet {
+export function createBrushedMetalTextureSet(anisotropy = 16): BrushedMetalTextureSet {
   const size = 256;
   const [ac, actx] = makeCanvas(size, size);
   const [rc, rctx] = makeCanvas(size, size);
@@ -67,7 +67,10 @@ export function createBrushedMetalTextureSet(anisotropy = 4): BrushedMetalTextur
     t.wrapS = THREE.RepeatWrapping;
     t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(2, 2);
-    t.anisotropy = Math.min(8, Math.max(1, anisotropy));
+    t.generateMipmaps = true;
+    t.minFilter = THREE.LinearMipmapLinearFilter;
+    t.magFilter = THREE.LinearFilter;
+    t.anisotropy = Math.min(16, Math.max(1, anisotropy));
     return t;
   };
 
@@ -96,6 +99,10 @@ export interface DigitalClusterData {
   lowRange: boolean;
   diffLock: boolean;
   headlights: boolean;
+  headlightMode?: 'off' | 'low' | 'high';
+  passLight?: boolean;
+  domeLight?: boolean;
+  fogLights?: boolean;
   handbrake: boolean;
   doorsOpen: boolean;
   indicatorDir: -1 | 0 | 1;
@@ -104,6 +111,8 @@ export interface DigitalClusterData {
   needleSweep: number; // 0..1 ignition self-test
   ignitionPhase: IgnitionPhase;
   altitudeM: number;
+  clockTime?: string; // Real IST "HH:MM"
+  clockDate?: string; // Real IST "31 Dec 2026"
 }
 
 export interface DigitalClusterController {
@@ -113,19 +122,20 @@ export interface DigitalClusterController {
 }
 
 /**
- * High-resolution (1024x384) OLED digital instrument cluster replacing legacy analog gauges.
+ * High-resolution (2048x768) OLED digital instrument cluster replacing legacy analog gauges.
  * Dirty-checked and throttled so GPU uploads occur only when displayed values change.
  */
-export function createDigitalClusterController(anisotropy = 4): DigitalClusterController {
+export function createDigitalClusterController(anisotropy = 16): DigitalClusterController {
   const W = 1024;
   const H = 384;
-  const [c, ctx] = makeCanvas(W, H);
+  const SCALE = 2; // 2048x768 crisp backing canvas
+  const [c, ctx] = makeCanvas(W * SCALE, H * SCALE);
   const texture = new THREE.CanvasTexture(c);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.minFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.magFilter = THREE.LinearFilter;
-  texture.generateMipmaps = false;
-  texture.anisotropy = Math.min(8, Math.max(1, anisotropy));
+  texture.generateMipmaps = true;
+  texture.anisotropy = Math.min(16, Math.max(1, anisotropy));
 
   let lastKey = '';
   let lastDraw = 0;
@@ -162,9 +172,11 @@ export function createDigitalClusterController(anisotropy = 4): DigitalClusterCo
     const tempBucket = Math.round(d.tempPct * 40);
     const gearText = d.gear === -1 ? 'R' : d.gear === 0 ? 'N' : String(d.gear);
     const sweepBucket = Math.round(d.needleSweep * 24);
+    const clockT = d.clockTime ?? '';
+    const clockD = d.clockDate ?? '';
     const key = isOff
-      ? 'OFF'
-      : `${spd}|${rpmDisplay}|${gearText}|${fuelBucket}|${tempBucket}|${d.lowRange ? 1 : 0}|${d.diffLock ? 1 : 0}|${d.headlights ? 1 : 0}|${d.handbrake ? 1 : 0}|${d.doorsOpen ? 1 : 0}|${d.indicatorDir}|${d.indicatorBlinkOn ? 1 : 0}|${d.warningLampsOn ? 1 : 0}|${sweepBucket}|${d.ignitionPhase}|${Math.round(d.altitudeM / 5)}`;
+      ? `OFF|${clockT}|${clockD}`
+      : `${spd}|${rpmDisplay}|${gearText}|${fuelBucket}|${tempBucket}|${d.lowRange ? 1 : 0}|${d.diffLock ? 1 : 0}|${d.headlights ? 1 : 0}|${d.headlightMode ?? ''}|${d.passLight ? 1 : 0}|${d.domeLight ? 1 : 0}|${d.fogLights ? 1 : 0}|${d.handbrake ? 1 : 0}|${d.doorsOpen ? 1 : 0}|${d.indicatorDir}|${d.indicatorBlinkOn ? 1 : 0}|${d.warningLampsOn ? 1 : 0}|${sweepBucket}|${d.ignitionPhase}|${Math.round(d.altitudeM / 5)}|${clockT}|${clockD}`;
 
     if (key === lastKey) return;
     const now = performance.now();
@@ -172,20 +184,34 @@ export function createDigitalClusterController(anisotropy = 4): DigitalClusterCo
     lastKey = key;
     lastDraw = now;
 
-    // Dark matte OLED background
-    ctx.fillStyle = '#06080a';
+    // 2x HiDPI transform for razor-sharp 2048x768 vector rasterization
+    ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+    // Pure high-contrast dark OLED background (zero glare)
+    ctx.fillStyle = '#050709';
     ctx.fillRect(0, 0, W, H);
 
     if (isOff) {
-      // Subtle dormant glass bezel sheen when ignition is OFF
+      // Subtle dormant glass bezel sheen + always-on dim IST clock when ignition is OFF
       ctx.strokeStyle = 'rgba(135, 165, 175, 0.14)';
       ctx.lineWidth = 4;
       ctx.strokeRect(10, 10, W - 20, H - 20);
-      ctx.fillStyle = 'rgba(200, 215, 220, 0.16)';
+      if (clockT) {
+        ctx.fillStyle = 'rgba(180, 205, 215, 0.55)';
+        ctx.font = 'bold 40px monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${clockT} IST`, W * 0.5, H * 0.36);
+        if (clockD) {
+          ctx.fillStyle = 'rgba(155, 180, 190, 0.42)';
+          ctx.font = '600 18px monospace';
+          ctx.fillText(clockD, W * 0.5, H * 0.49);
+        }
+      }
+      ctx.fillStyle = 'rgba(200, 215, 220, 0.22)';
       ctx.font = '600 18px monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('PRESS [I] FOR IGNITION', W * 0.5, H * 0.5);
+      ctx.fillText('PRESS [I] FOR IGNITION', W * 0.5, H * 0.66);
       texture.needsUpdate = true;
       return;
     }
@@ -225,13 +251,21 @@ export function createDigitalClusterController(anisotropy = 4): DigitalClusterCo
 
     const lampOn = d.warningLampsOn;
     const yLamp = 42;
-    drawLamp(190, yLamp, 'BATT', lampOn, '#ef5340');
-    drawLamp(288, yLamp, 'OIL', lampOn, '#ef5340');
-    drawLamp(386, yLamp, 'CHECK', lampOn, '#f2ad3d');
-    drawLamp(484, yLamp, 'GLOW', lampOn || d.ignitionPhase === 'cranking', '#f2ad3d');
-    drawLamp(582, yLamp, 'PARK', lampOn || d.handbrake, '#ef5340');
-    drawLamp(680, yLamp, 'LIGHTS', d.headlights, '#58b87d');
-    drawLamp(778, yLamp, 'DOOR', d.doorsOpen, '#f2ad3d');
+    drawLamp(180, yLamp, 'BATT', lampOn, '#ef5340');
+    drawLamp(276, yLamp, 'OIL', lampOn, '#ef5340');
+    drawLamp(372, yLamp, 'CHECK', lampOn, '#f2ad3d');
+    drawLamp(468, yLamp, 'GLOW', lampOn || d.ignitionPhase === 'cranking', '#f2ad3d');
+    drawLamp(564, yLamp, 'PARK', lampOn || d.handbrake, '#ef5340');
+    const effBeam = d.passLight ? 'high' : (d.headlightMode ?? (d.headlights ? 'low' : 'off'));
+    drawLamp(
+      660,
+      yLamp,
+      d.passLight ? 'PASS' : effBeam === 'high' ? 'HIGH' : effBeam === 'low' ? 'LOW' : 'LIGHTS',
+      effBeam !== 'off',
+      effBeam === 'high' ? '#4ca8ff' : '#58b87d'
+    );
+    drawLamp(756, yLamp, 'FOG', Boolean(d.fogLights), '#f2bc42');
+    drawLamp(852, yLamp, d.doorsOpen ? 'DOOR' : 'DOME', d.doorsOpen || Boolean(d.domeLight), d.doorsOpen ? '#f2ad3d' : '#ffd58a');
 
     // Subtle divider under lamp bar
     ctx.strokeStyle = 'rgba(255,255,255,0.10)';
@@ -287,14 +321,14 @@ export function createDigitalClusterController(anisotropy = 4): DigitalClusterCo
 
     // --- CENTER: HERO DIGITAL SPEED + GEAR + 4H/4L + DIFF ---
     const speedDisplay = Math.max(spd, Math.round(d.needleSweep * 180));
-    ctx.fillStyle = '#f8faf8';
-    ctx.font = 'bold 126px monospace';
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '800 134px ui-monospace, "JetBrains Mono", Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(String(speedDisplay), W * 0.5, 198);
 
-    ctx.fillStyle = '#8aa3ad';
-    ctx.font = 'bold 20px sans-serif';
+    ctx.fillStyle = '#b4c9d1';
+    ctx.font = '700 22px system-ui, -apple-system, sans-serif';
     ctx.fillText('KM/H', W * 0.5, 266);
 
     // Bottom center status strip: Gear box + 4H/4L + Diff Lock + Altitude
@@ -377,19 +411,24 @@ export function createDigitalClusterController(anisotropy = 4): DigitalClusterCo
     drawBarGauge(766, 'FUEL', 'F', 'E', d.fuelPct, fuelLow ? '#ef523e' : '#e89c40', fuelLow);
     drawBarGauge(882, 'TEMP', 'H', 'C', d.tempPct, tempHot ? '#ef523e' : '#52b8c9', tempHot);
 
-    // Subtle elevation readout under right gauges
-    ctx.fillStyle = '#7e97a1';
-    ctx.font = 'bold 16px monospace';
+    // Subtle IST digital clock & date + elevation readout inside OLED panel
+    if (clockT) {
+      ctx.fillStyle = '#dce8ee';
+      ctx.font = 'bold 20px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${clockT} IST`, W * 0.5, 98);
+      if (clockD) {
+        ctx.fillStyle = '#8aa3ad';
+        ctx.font = '600 13px monospace';
+        ctx.fillText(clockD, W * 0.5, 118);
+      }
+    }
+    ctx.fillStyle = '#9bb4be';
+    ctx.font = '700 17px ui-monospace, "JetBrains Mono", Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.fillText(`${Math.round(d.altitudeM)}m ASL`, 824, 332);
 
-    // Subtle subtle top glass highlight sheen
-    const sheen = ctx.createLinearGradient(0, 0, 0, H * 0.42);
-    sheen.addColorStop(0, 'rgba(255,255,255,0.05)');
-    sheen.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = sheen;
-    ctx.fillRect(10, 10, W - 20, H * 0.4);
-
+    // No painted glass glare sheen — keep OLED gauges 100% crisp and glare-free
     texture.needsUpdate = true;
   };
 
@@ -429,15 +468,17 @@ export interface ReverseOverlayController {
  * Transparent high-contrast overlay composited above the live rear camera feed on the central touchscreen.
  * Renders dynamic steering-bent distance guide lines (3m green, 2m amber, 1m red) and live distance readout.
  */
-export function createReverseOverlayController(): ReverseOverlayController {
+export function createReverseOverlayController(anisotropy = 16): ReverseOverlayController {
   const W = 512;
   const H = 288;
-  const [c, ctx] = makeCanvas(W, H);
+  const SCALE = 4; // 2048x1152 crisp backing canvas
+  const [c, ctx] = makeCanvas(W * SCALE, H * SCALE);
   const texture = new THREE.CanvasTexture(c);
   texture.colorSpace = THREE.SRGBColorSpace;
-  texture.minFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.magFilter = THREE.LinearFilter;
-  texture.generateMipmaps = false;
+  texture.generateMipmaps = true;
+  texture.anisotropy = Math.min(16, Math.max(1, anisotropy));
 
   let lastKey = '';
   let lastDraw = 0;
@@ -452,6 +493,7 @@ export function createReverseOverlayController(): ReverseOverlayController {
     lastKey = key;
     lastDraw = now;
 
+    ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
     ctx.clearRect(0, 0, W, H);
 
     // Subtle dark header strip for crisp readability over sunlit scenery

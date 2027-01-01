@@ -140,11 +140,14 @@ export interface ProceduralTextureLibrary {
   rockAlbedo: THREE.Texture;
   rockNormal: THREE.Texture;
   rockRoughness: THREE.Texture;
+  rockHeight: THREE.DataTexture;
   leafClusterAlbedo: THREE.Texture;
   leafClusterAltAlbedo: THREE.Texture;
   leafClusterNormal: THREE.Texture;
   leafClusterRoughness: THREE.Texture;
   grassTuftAlbedo: THREE.CanvasTexture;
+  fernAlbedo: THREE.CanvasTexture;
+  tyreTrackAlbedo: THREE.CanvasTexture;
   flakeNormal: THREE.DataTexture;
   paintRoughness: THREE.CanvasTexture;
   tyreAlbedo: THREE.Texture;
@@ -182,10 +185,10 @@ export function createProceduralTextureLibrary(
   maxAnisotropy: number,
   isSoftwareGl = false
 ): ProceduralTextureLibrary {
-  const aniso = Math.min(8, Math.max(1, maxAnisotropy));
-  // Generate true 1K PBR sets on GPU; fall back to 512px on software WebGL for snappy headless rendering
-  const hiSize = isSoftwareGl ? 512 : 1024;
-  const medSize = isSoftwareGl ? 256 : 512;
+  const aniso = Math.min(16, Math.max(1, maxAnisotropy));
+  // Generate sharp 2K PBR sets on GPU with mipmaps & anisotropy 16; keep 512px on CPU software WebGL
+  const hiSize = isSoftwareGl ? 512 : 2048;
+  const medSize = isSoftwareGl ? 256 : 1024;
 
   // 1. Weathered Mountain Tar Road (1K aggregate asphalt + hairline cracks + matte non-glowing lines)
   const tarSize = hiSize;
@@ -268,7 +271,7 @@ export function createProceduralTextureLibrary(
   const tarRoughness = finalizeTexture(tarRC, false, aniso, 1, 1);
   const tarNormal = heightToNormalTexture(tarH, tarSize, 11.5);
 
-  // 2. Dry/Damp Kerala Red-Brown Soil & Mud Trail (1K, matte soil roughness ~0.90)
+  // 2. Kerala Red Laterite Mud & Off-Road Trail (rich iron-oxide terracotta + pebble clods + wet rut streaks + crisp POM height)
   const mudSize = hiSize;
   const [mudC, mudCtx] = makeCanvas(mudSize, mudSize);
   const [mudRC, mudRCtx] = makeCanvas(mudSize, mudSize);
@@ -283,16 +286,27 @@ export function createProceduralTextureLibrary(
     for (let x = 0; x < mudSize; x++) {
       const i = y * mudSize + x;
       const u = x / mudSize;
-      const rutL = Math.exp(-Math.pow((u - 0.28) / 0.11, 2));
-      const rutR = Math.exp(-Math.pow((u - 0.72) / 0.11, 2));
+      // Match twin wheel tracks & raised centre ridge across ribbon UV
+      const rutL = Math.exp(-Math.pow((u - 0.30) / 0.105, 2));
+      const rutR = Math.exp(-Math.pow((u - 0.70) / 0.105, 2));
       const rutMask = Math.min(1, rutL + rutR);
+      const ridgeMask = Math.exp(-Math.pow((u - 0.50) / 0.11, 2));
       const clods = tileFbm(u, v, 8, 4, 41);
       const pebbles = tileFbm(u, v, 34, 3, 57);
-      const grit = (rngMud() - 0.5) * 0.18;
-      // Subtle chevron tyre track imprints along the ruts
-      const lug = rutMask * Math.max(0, Math.sin(v * Math.PI * 2 * 18 + Math.abs(u - 0.5) * 20)) * 0.11;
+      const strata = tileFbm(u * 2.0, v * 0.75, 6, 3, 89);
+      const ironstone = Math.max(0, tileFbm(u, v, 22, 2, 107) - 0.62) * 2.4;
+      const grit = (rngMud() - 0.5) * 0.20;
+      // Subtle weathered off-road tyre lug imprints pressed into ruts (avoid mechanical stripes when wet)
+      const lugWave = Math.sin(v * Math.PI * 2 * 14 + Math.abs(u - 0.5) * 20 + (clods - 0.5) * 2.4);
+      const lug = rutMask * Math.max(0, lugWave) * 0.055;
 
-      const h = Math.max(0, Math.min(1, 0.58 - rutMask * 0.34 - lug + (clods - 0.5) * 0.42 + (pebbles - 0.5) * 0.22 + grit * 0.26));
+      const h = Math.max(
+        0,
+        Math.min(
+          1,
+          0.56 + ridgeMask * 0.12 - rutMask * 0.30 - lug + (clods - 0.5) * 0.42 + (pebbles - 0.5) * 0.24 + ironstone * 0.12 + grit * 0.20
+        )
+      );
       mudH[i] = h;
       const hb = Math.round(h * 255);
       const idx = i * 4;
@@ -301,22 +315,24 @@ export function createProceduralTextureLibrary(
       mudHBytes[idx + 2] = hb;
       mudHBytes[idx + 3] = 255;
 
-      const edgeGrass = Math.pow(Math.max(0, Math.abs(u - 0.5) - 0.37) / 0.13, 2);
-      const darken = rutMask * 0.34 + lug * 0.8;
-      let r = (106 + (clods - 0.5) * 34 + (pebbles - 0.5) * 28 + grit * 20) * (1 - darken);
-      let g = (75 + (clods - 0.5) * 24 + (pebbles - 0.5) * 20 + grit * 15) * (1 - darken);
-      let b = (51 + (clods - 0.5) * 16 + (pebbles - 0.5) * 14 + grit * 10) * (1 - darken);
-      r = r * (1 - edgeGrass) + 58 * edgeGrass;
+      const edgeGrass = Math.pow(Math.max(0, Math.abs(u - 0.5) - 0.39) / 0.11, 2);
+      const darken = rutMask * 0.34 + lug * 0.65;
+      // Authentic Western Ghats / Munnar iron-rich red laterite earth palette
+      let r = (140 + (clods - 0.5) * 42 + (strata - 0.5) * 20 + (pebbles - 0.5) * 26 + ironstone * 20 + grit * 16) * (1 - darken);
+      let g = (74 + (clods - 0.5) * 26 + (strata - 0.5) * 14 + (pebbles - 0.5) * 18 + ironstone * 6 + grit * 12) * (1 - darken);
+      let b = (46 + (clods - 0.5) * 18 + (strata - 0.5) * 10 + (pebbles - 0.5) * 14 - ironstone * 4 + grit * 9) * (1 - darken);
+      // Darker compacted wet clay & subtle red-olive moss right at edge verges
+      r = r * (1 - edgeGrass) + 64 * edgeGrass;
       g = g * (1 - edgeGrass) + 74 * edgeGrass;
-      b = b * (1 - edgeGrass) + 42 * edgeGrass;
+      b = b * (1 - edgeGrass) + 40 * edgeGrass;
 
       mudImg.data[idx] = Math.max(0, Math.min(255, r));
       mudImg.data[idx + 1] = Math.max(0, Math.min(255, g));
       mudImg.data[idx + 2] = Math.max(0, Math.min(255, b));
       mudImg.data[idx + 3] = 255;
 
-      // Matte mud roughness centered firmly at 0.90 (230/255) — puddles are separate glossy meshes!
-      const rough = Math.round(Math.max(216, Math.min(248, 230 - rutMask * 8 + (pebbles - 0.5) * 20)));
+      // Dry dusty laterite ~0.92 (234), damp compacted ruts ~0.76 (194) — shader drives live wetness sheen!
+      const rough = Math.round(Math.max(186, Math.min(248, 234 - rutMask * 32 + ridgeMask * 8 + (pebbles - 0.5) * 16)));
       mudRImg.data[idx] = rough;
       mudRImg.data[idx + 1] = rough;
       mudRImg.data[idx + 2] = rough;
@@ -327,7 +343,7 @@ export function createProceduralTextureLibrary(
   mudRCtx.putImageData(mudRImg, 0, 0);
   const mudAlbedo = finalizeTexture(mudC, true, aniso, 1, 1);
   const mudRoughness = finalizeTexture(mudRC, false, aniso, 1, 1);
-  const mudNormal = heightToNormalTexture(mudH, mudSize, 12.5);
+  const mudNormal = heightToNormalTexture(mudH, mudSize, 7.5);
   const mudHeight = new THREE.DataTexture(mudHBytes, mudSize, mudSize, THREE.RGBAFormat);
   mudHeight.colorSpace = THREE.NoColorSpace;
   mudHeight.wrapS = THREE.RepeatWrapping;
@@ -450,11 +466,12 @@ export function createProceduralTextureLibrary(
   const barkRoughness = finalizeTexture(bkRC, false, aniso, 2, 2);
   const barkNormal = heightToNormalTexture(bkH, bSize, 13.0, 2, 2);
 
-  // 4b. Weathered Kerala Granite & Mossy Roadside Stone PBR set (matte ~0.94)
+  // 4b. Weathered Kerala Granite & Mossy Rock Face PBR set (matte ~0.92 + heightmap for POM)
   const rkSize = medSize;
   const [rkC, rkCtx] = makeCanvas(rkSize, rkSize);
   const [rkRC, rkRCtx] = makeCanvas(rkSize, rkSize);
   const rkH = new Float32Array(rkSize * rkSize);
+  const rkHBytes = new Uint8Array(rkSize * rkSize * 4);
   const rkImg = rkCtx.createImageData(rkSize, rkSize);
   const rkRImg = rkRCtx.createImageData(rkSize, rkSize);
   const rngRk = mulberry32(439);
@@ -463,27 +480,40 @@ export function createProceduralTextureLibrary(
     for (let x = 0; x < rkSize; x++) {
       const i = y * rkSize + x;
       const u = x / rkSize;
-      const strata = tileFbm(u, v, 6, 4, 211);
+      const strata = tileFbm(u * 1.1, v * 1.8, 6, 4, 211);
+      const crack = Math.abs(tileFbm(u * 2, v * 2, 7, 3, 251) - 0.5);
+      const isCrack = crack < 0.025 ? (1 - crack / 0.025) * 0.42 : 0;
       const crystal = tileFbm(u, v, 28, 3, 227);
-      const moss = Math.max(0, tileFbm(u, v, 5, 3, 241) - 0.60) * 2.1;
+      const moss = Math.max(0, tileFbm(u, v, 5, 3, 241) - 0.52) * 2.25;
+      const lateriteStain = Math.max(0, tileFbm(u, v, 4, 2, 263) - 0.62) * 1.6;
       const speck = (rngRk() - 0.5) * 0.22;
-      const h = Math.max(0, Math.min(1, strata * 0.58 + crystal * 0.34 + speck * 0.16));
+      const h = Math.max(0, Math.min(1, strata * 0.58 + crystal * 0.34 - isCrack + speck * 0.16));
       rkH[i] = h;
+      const hb = Math.round(h * 255);
 
-      let r = 98 + (strata - 0.5) * 34 + (crystal - 0.5) * 26 + speck * 22;
-      let g = 99 + (strata - 0.5) * 32 + (crystal - 0.5) * 26 + speck * 22;
-      let b = 94 + (strata - 0.5) * 28 + (crystal - 0.5) * 22 + speck * 20;
-      r = r * (1 - moss * 0.45) + 64 * (moss * 0.45);
-      g = g * (1 - moss * 0.45) + 84 * (moss * 0.45);
-      b = b * (1 - moss * 0.45) + 46 * (moss * 0.45);
+      // Dark Western Ghats charnockite granite with mossy crevices & faint red laterite wash
+      let r = (88 + (strata - 0.5) * 38 + (crystal - 0.5) * 28 + speck * 20) * (1 - isCrack * 0.55);
+      let g = (90 + (strata - 0.5) * 34 + (crystal - 0.5) * 26 + speck * 20) * (1 - isCrack * 0.55);
+      let b = (86 + (strata - 0.5) * 30 + (crystal - 0.5) * 24 + speck * 18) * (1 - isCrack * 0.55);
+      r = r * (1 - moss * 0.52) + 58 * (moss * 0.52);
+      g = g * (1 - moss * 0.52) + 86 * (moss * 0.52);
+      b = b * (1 - moss * 0.52) + 40 * (moss * 0.52);
+      r = r * (1 - lateriteStain * 0.32) + 128 * (lateriteStain * 0.32);
+      g = g * (1 - lateriteStain * 0.32) + 68 * (lateriteStain * 0.32);
+      b = b * (1 - lateriteStain * 0.32) + 42 * (lateriteStain * 0.32);
 
       const idx = i * 4;
+      rkHBytes[idx] = hb;
+      rkHBytes[idx + 1] = hb;
+      rkHBytes[idx + 2] = hb;
+      rkHBytes[idx + 3] = 255;
+
       rkImg.data[idx] = Math.max(0, Math.min(255, r));
       rkImg.data[idx + 1] = Math.max(0, Math.min(255, g));
       rkImg.data[idx + 2] = Math.max(0, Math.min(255, b));
       rkImg.data[idx + 3] = 255;
 
-      const rough = Math.round(Math.max(222, Math.min(252, 240 - crystal * 12)));
+      const rough = Math.round(Math.max(210, Math.min(252, 238 - crystal * 12 + moss * 8)));
       rkRImg.data[idx] = rough;
       rkRImg.data[idx + 1] = rough;
       rkRImg.data[idx + 2] = rough;
@@ -494,7 +524,15 @@ export function createProceduralTextureLibrary(
   rkRCtx.putImageData(rkRImg, 0, 0);
   const rockAlbedo = finalizeTexture(rkC, true, aniso, 2, 2);
   const rockRoughness = finalizeTexture(rkRC, false, aniso, 2, 2);
-  const rockNormal = heightToNormalTexture(rkH, rkSize, 12.0, 2, 2);
+  const rockNormal = heightToNormalTexture(rkH, rkSize, 13.5, 2, 2);
+  const rockHeight = new THREE.DataTexture(rkHBytes, rkSize, rkSize, THREE.RGBAFormat);
+  rockHeight.colorSpace = THREE.NoColorSpace;
+  rockHeight.wrapS = THREE.RepeatWrapping;
+  rockHeight.wrapT = THREE.RepeatWrapping;
+  rockHeight.magFilter = THREE.LinearFilter;
+  rockHeight.minFilter = THREE.LinearMipmapLinearFilter;
+  rockHeight.generateMipmaps = true;
+  rockHeight.needsUpdate = true;
 
   // 5. Alpha-Cut Leaf Card Clusters (TWO distinct rich foliage card sets for varied crowns!)
   const buildLeafCardCanvas = (seed: number, palette: string[], leafCount: number, size: number) => {
@@ -565,7 +603,7 @@ export function createProceduralTextureLibrary(
     return { lcC, lcCtx, lcRC };
   };
 
-  const lcSize = medSize === 512 ? 512 : 512;
+  const lcSize = isSoftwareGl ? 512 : 1024;
   const lcMain = buildLeafCardCanvas(
     557,
     ['#43652e', '#507536', '#5c823d', '#688940', '#395726', '#718a3f'],
@@ -610,6 +648,66 @@ export function createProceduralTextureLibrary(
     gtCtx.fill();
   }
   const grassTuftAlbedo = finalizeTexture(gtC, true, aniso, 1, 1, false);
+
+  // 6b. Alpha-Cut Feathery Tropical Fern Frond Card (for Kerala cuttings, boulders & stream banks)
+  const fnSize = 256;
+  const [fnC, fnCtx] = makeCanvas(fnSize, fnSize);
+  fnCtx.clearRect(0, 0, fnSize, fnSize);
+  fnCtx.strokeStyle = '#3a5724';
+  fnCtx.lineWidth = 4;
+  fnCtx.beginPath();
+  fnCtx.moveTo(128, 252);
+  fnCtx.quadraticCurveTo(124, 130, 128, 14);
+  fnCtx.stroke();
+  for (let i = 0; i < 16; i++) {
+    const t = i / 15;
+    const py = 236 - t * 212;
+    const pinnaLen = (1 - Math.abs(t - 0.34) * 1.25) * 94 + 14;
+    const pinnaW = 10 * (1 - t * 0.45);
+    const tone = i % 2 === 0 ? '#4d762f' : '#3d6326';
+    for (const side of [-1, 1]) {
+      fnCtx.fillStyle = tone;
+      fnCtx.beginPath();
+      fnCtx.moveTo(128, py + 2);
+      fnCtx.quadraticCurveTo(128 + side * pinnaLen * 0.55, py - pinnaW * 1.1, 128 + side * pinnaLen, py - 8 - t * 6);
+      fnCtx.quadraticCurveTo(128 + side * pinnaLen * 0.55, py + pinnaW * 0.65, 128, py - 3);
+      fnCtx.closePath();
+      fnCtx.fill();
+    }
+  }
+  const fernAlbedo = finalizeTexture(fnC, true, aniso, 1, 1, false);
+
+  // 6c. Persistent Mud Tyre Track Decal (dark recessed chevron tread imprint)
+  const [ttC, ttCtx] = makeCanvas(128, 128);
+  ttCtx.clearRect(0, 0, 128, 128);
+  // Soft recessed track bed
+  const ttGrad = ttCtx.createLinearGradient(0, 0, 128, 0);
+  ttGrad.addColorStop(0, 'rgba(38, 18, 10, 0)');
+  ttGrad.addColorStop(0.22, 'rgba(38, 18, 10, 0.58)');
+  ttGrad.addColorStop(0.5, 'rgba(26, 12, 7, 0.68)');
+  ttGrad.addColorStop(0.78, 'rgba(38, 18, 10, 0.58)');
+  ttGrad.addColorStop(1, 'rgba(38, 18, 10, 0)');
+  ttCtx.fillStyle = ttGrad;
+  ttCtx.fillRect(0, 0, 128, 128);
+  // Crisp off-road MT chevron lug stamps
+  ttCtx.fillStyle = 'rgba(18, 8, 4, 0.72)';
+  for (let y = 6; y < 126; y += 22) {
+    ttCtx.beginPath();
+    ttCtx.moveTo(16, y);
+    ttCtx.lineTo(58, y + 9);
+    ttCtx.lineTo(58, y + 17);
+    ttCtx.lineTo(16, y + 8);
+    ttCtx.closePath();
+    ttCtx.fill();
+    ttCtx.beginPath();
+    ttCtx.moveTo(112, y + 6);
+    ttCtx.lineTo(70, y + 15);
+    ttCtx.lineTo(70, y + 23);
+    ttCtx.lineTo(112, y + 14);
+    ttCtx.closePath();
+    ttCtx.fill();
+  }
+  const tyreTrackAlbedo = finalizeTexture(ttC, true, aniso, 1, 1, false);
 
   // 7. Metallic Clearcoat Micro-flake Normal Map (for glossy car paint ONLY)
   const fSize = 128;
@@ -1034,12 +1132,14 @@ export function createProceduralTextureLibrary(
   const teaBushNormal = heightToNormalTexture(tbH, tbSize, 7.8, 2, 2);
   const teaBushRoughness = finalizeTexture(tbRC, false, aniso, 2, 2);
 
-  // 11. Soft Radial Particle (dust / mist / smoke / droplets)
+  // 11. Soft Radial Particle (dust / mist / droplets — fades smoothly to zero well inside quad bounds!)
   const [spC, spCtx] = makeCanvas(128, 128);
-  const spGrad = spCtx.createRadialGradient(64, 64, 4, 64, 64, 62);
-  spGrad.addColorStop(0, 'rgba(255,255,255,0.92)');
-  spGrad.addColorStop(0.45, 'rgba(255,255,255,0.45)');
-  spGrad.addColorStop(1, 'rgba(255,255,255,0)');
+  const spGrad = spCtx.createRadialGradient(64, 64, 2, 64, 64, 56);
+  spGrad.addColorStop(0.0, 'rgba(255,255,255,0.95)');
+  spGrad.addColorStop(0.28, 'rgba(255,255,255,0.62)');
+  spGrad.addColorStop(0.62, 'rgba(255,255,255,0.18)');
+  spGrad.addColorStop(0.88, 'rgba(255,255,255,0.02)');
+  spGrad.addColorStop(1.0, 'rgba(255,255,255,0)');
   spCtx.fillStyle = spGrad;
   spCtx.fillRect(0, 0, 128, 128);
   const softParticle = new THREE.CanvasTexture(spC);
@@ -1064,7 +1164,7 @@ export function createProceduralTextureLibrary(
 
   // Ensure every procedural albedo, normal, roughness, height & cutout texture uses trilinear mipmaps + anisotropy
   [
-    tarNormal, mudNormal, mudHeight, grassNormal, barkNormal, rockNormal,
+    tarNormal, mudNormal, mudHeight, grassNormal, barkNormal, rockNormal, rockHeight,
     leafClusterNormal, flakeNormal, tyreNormal, plasticGrainNormal,
     leatherNormal, hardTopNormal, bananaLeafNormal, teaBushNormal,
     contactShadow, softParticle,
@@ -1093,11 +1193,14 @@ export function createProceduralTextureLibrary(
     rockAlbedo,
     rockNormal,
     rockRoughness,
+    rockHeight,
     leafClusterAlbedo,
     leafClusterAltAlbedo,
     leafClusterNormal,
     leafClusterRoughness,
     grassTuftAlbedo,
+    fernAlbedo,
+    tyreTrackAlbedo,
     flakeNormal,
     paintRoughness,
     tyreAlbedo,
@@ -1146,11 +1249,14 @@ export function createProceduralTextureLibrary(
         rockAlbedo,
         rockNormal,
         rockRoughness,
+        rockHeight,
         leafClusterAlbedo,
         leafClusterAltAlbedo,
         leafClusterNormal,
         leafClusterRoughness,
         grassTuftAlbedo,
+        fernAlbedo,
+        tyreTrackAlbedo,
         flakeNormal,
         paintRoughness,
         tyreAlbedo,
@@ -1223,7 +1329,10 @@ export async function loadExternalTextureSets(
         (loaded) => {
           target.image = loaded.image;
           target.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-          target.anisotropy = Math.min(8, Math.max(1, maxAnisotropy));
+          target.generateMipmaps = true;
+          target.minFilter = THREE.LinearMipmapLinearFilter;
+          target.magFilter = THREE.LinearFilter;
+          target.anisotropy = Math.min(16, Math.max(1, maxAnisotropy));
           target.needsUpdate = true;
           loaded.dispose();
           resolve(true);
@@ -1340,10 +1449,16 @@ export interface DashScreenController {
   dispose: () => void;
 }
 
-export function createDashScreenController(): DashScreenController {
-  const [c, ctx] = makeCanvas(512, 256);
+export function createDashScreenController(anisotropy = 16): DashScreenController {
+  // 2048x1024 high-DPI touchscreen canvas rendered via 4x crisp vector transform
+  const scale = 4;
+  const [c, ctx] = makeCanvas(512 * scale, 256 * scale);
   const texture = new THREE.CanvasTexture(c);
   texture.colorSpace = THREE.SRGBColorSpace;
+  texture.generateMipmaps = true;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.anisotropy = Math.min(16, Math.max(1, anisotropy));
 
   let lastDraw = 0;
 
@@ -1352,21 +1467,22 @@ export function createDashScreenController(): DashScreenController {
     if (now - lastDraw < 90) return;
     lastDraw = now;
 
-    ctx.fillStyle = '#0c1310';
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.fillStyle = '#090f0d';
     ctx.fillRect(0, 0, 512, 256);
 
-    ctx.strokeStyle = 'rgba(217,155,67,0.35)';
+    ctx.strokeStyle = 'rgba(217,155,67,0.48)';
     ctx.lineWidth = 3;
     ctx.strokeRect(8, 8, 496, 240);
 
-    ctx.fillStyle = 'rgba(217,155,67,0.16)';
-    ctx.fillRect(10, 10, 492, 34);
-    ctx.fillStyle = '#e8c488';
-    ctx.font = 'bold 18px monospace';
+    ctx.fillStyle = 'rgba(217,155,67,0.20)';
+    ctx.fillRect(10, 10, 492, 36);
+    ctx.fillStyle = '#f5d493';
+    ctx.font = '800 18px ui-monospace, "JetBrains Mono", Menlo, monospace';
     ctx.textAlign = 'left';
-    ctx.fillText(`TERRAIN: ${d.surface.toUpperCase()}`, 22, 33);
+    ctx.fillText(`TERRAIN: ${d.surface.toUpperCase()}`, 22, 34);
     ctx.textAlign = 'right';
-    ctx.fillText(`${Math.round(d.speedKmh)} KM/H`, 490, 33);
+    ctx.fillText(`${Math.round(d.speedKmh)} KM/H`, 490, 34);
 
     ctx.fillStyle = '#8fa396';
     ctx.font = '600 15px sans-serif';

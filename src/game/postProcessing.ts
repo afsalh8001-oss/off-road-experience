@@ -4,7 +4,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import type { GraphicsPreset } from './settings';
 
 export interface PostProcessingRig {
@@ -12,8 +12,9 @@ export interface PostProcessingRig {
   aoPass: ShaderPass;
   bloomPass: UnrealBloomPass;
   gradePass: ShaderPass;
+  smaaPass: SMAAPass;
   outputPass: OutputPass;
-  fxaaPass: ShaderPass;
+  sharpenPass: ShaderPass;
   setPreset: (preset: GraphicsPreset) => void;
   resize: (width: number, height: number, pixelRatio: number) => void;
   update: (opts: {
@@ -22,6 +23,7 @@ export interface PostProcessingRig {
     godRays: boolean;
     motionBlur: boolean;
     heatHaze: boolean;
+    cockpitMode?: boolean;
     speedNorm: number;
     sunScreenX: number;
     sunScreenY: number;
@@ -37,11 +39,11 @@ const DepthAoShader = {
   uniforms: {
     tDiffuse: { value: null },
     tDepth: { value: null },
-    uResolution: { value: new THREE.Vector2(1280, 720) },
-    uCameraNear: { value: 0.12 },
-    uCameraFar: { value: 1200.0 },
+    uResolution: { value: new THREE.Vector2(3840, 2160) },
+    uCameraNear: { value: 0.25 },
+    uCameraFar: { value: 1050.0 },
     uAoStrength: { value: 0.42 },
-    uSamples: { value: 8 },
+    uSamples: { value: 6 },
   },
   vertexShader: `
     varying vec2 vUv;
@@ -68,24 +70,24 @@ const DepthAoShader = {
     void main() {
       vec4 baseCol = texture2D(tDiffuse, vUv);
       float rawD = texture2D(tDepth, vUv).r;
-      // Do not darken sky or ultra-distant haze
+      // Do not darken sky, ultra-distant haze, or near cockpit screens (< 1.2m)
       if (rawD >= 0.9994 || uAoStrength <= 0.001) {
         gl_FragColor = baseCol;
         return;
       }
 
       float centerZ = linearViewDepth(rawD);
-      if (centerZ > 110.0) {
+      if (centerZ > 85.0 || centerZ < 1.15) {
         gl_FragColor = baseCol;
         return;
       }
 
       // Fade AO gracefully with distance so far hills stay crisp and airy
-      float distFade = 1.0 - smoothstep(28.0, 105.0, centerZ);
+      float distFade = 1.0 - smoothstep(24.0, 82.0, centerZ);
+      float nearFade = smoothstep(1.15, 2.1, centerZ);
       float radiusPx = clamp(24.0 / max(1.0, centerZ * 0.45), 3.0, 12.0);
       vec2 texel = radiusPx / max(vec2(1.0), uResolution);
 
-      // 8-direction Poisson-like disk offsets
       vec2 dirs[8];
       dirs[0] = vec2( 1.0,  0.0);
       dirs[1] = vec2(-1.0,  0.0);
@@ -104,19 +106,16 @@ const DepthAoShader = {
         float sd = texture2D(tDepth, clamp(vUv + dirs[i] * texel * ring, 0.0, 1.0)).r;
         float sampleZ = linearViewDepth(sd);
         float dz = centerZ - sampleZ;
-        // Tight contact range: closer occluder inside 0.05m..1.8m darkens crevice; ignore huge sky/tree jumps & grazing noise
         float rangeMask = smoothstep(0.05, 0.18, dz) * (1.0 - smoothstep(0.55, 1.8, dz));
-        // Ignore background sky pixels completely
         rangeMask *= step(sd, 0.9992);
         occ += rangeMask;
         weightSum += 1.0;
       }
 
-      float ao = 1.0 - (occ / weightSum) * uAoStrength * distFade;
-      ao = clamp(ao, 0.78, 1.0);
-      // Do not crush emissive HDR lamp pixels
+      float ao = 1.0 - (occ / weightSum) * uAoStrength * distFade * nearFade;
+      ao = clamp(ao, 0.80, 1.0);
       float lum = dot(baseCol.rgb, vec3(0.299, 0.587, 0.114));
-      float emissiveKeep = smoothstep(1.15, 2.0, lum);
+      float emissiveKeep = smoothstep(1.05, 1.85, lum);
       float finalAo = mix(ao, 1.0, emissiveKeep);
       gl_FragColor = vec4(baseCol.rgb * finalAo, baseCol.a);
     }
@@ -130,6 +129,7 @@ const CinematicGradeShader = {
     uBlurAmount: { value: 0 },
     uHeatHaze: { value: 0 },
     uGodRayAmount: { value: 0 },
+    uCockpitMask: { value: 0 },
     uSunUv: { value: new THREE.Vector2(0.7, 0.72) },
   },
   vertexShader: `
@@ -145,26 +145,31 @@ const CinematicGradeShader = {
     uniform float uBlurAmount;
     uniform float uHeatHaze;
     uniform float uGodRayAmount;
+    uniform float uCockpitMask;
     uniform vec2 uSunUv;
     varying vec2 vUv;
 
     void main() {
       vec2 uv = vUv;
 
-      // Gentle, low-frequency warm horizon air shimmer (never strobes distant foliage)
-      if (uHeatHaze > 0.001) {
+      // Keep the entire dashboard, cluster and touchscreen free of haze, blur & sun glare in cockpit mode
+      float dashProtect = uCockpitMask * (1.0 - smoothstep(0.50, 0.64, uv.y));
+      float fxWeight = 1.0 - dashProtect;
+
+      // Gentle, low-frequency warm horizon air shimmer (never touches dashboard or distant strobing)
+      if (uHeatHaze > 0.001 && fxWeight > 0.01) {
         float hazeBand = smoothstep(0.66, 0.50, uv.y) * smoothstep(0.38, 0.52, uv.y);
-        float ripple = sin(uv.y * 42.0 - uTime * 3.8 + uv.x * 12.0) * 0.00018;
-        uv.x += ripple * hazeBand * uHeatHaze;
+        float ripple = sin(uv.y * 42.0 - uTime * 3.8 + uv.x * 12.0) * 0.00016;
+        uv.x += ripple * hazeBand * uHeatHaze * fxWeight;
       }
 
       vec3 col = texture2D(tDiffuse, uv).rgb;
 
-      // Very subtle speed-based radial motion blur at outer screen edges only
-      if (uBlurAmount > 0.002) {
+      // Subtle speed-based radial motion blur at outer screen edges only (never on cockpit screens)
+      if (uBlurAmount > 0.002 && fxWeight > 0.01 && uCockpitMask < 0.5) {
         vec2 dir = uv - vec2(0.5, 0.48);
         float edge = clamp(length(dir) * 1.4, 0.0, 1.0);
-        vec2 stepUv = dir * (uBlurAmount * 0.011 * edge * edge);
+        vec2 stepUv = dir * (uBlurAmount * 0.010 * edge * edge);
         vec3 acc = col * 0.48;
         acc += texture2D(tDiffuse, uv - stepUv * 1.0).rgb * 0.24;
         acc += texture2D(tDiffuse, uv - stepUv * 2.0).rgb * 0.16;
@@ -172,8 +177,8 @@ const CinematicGradeShader = {
         col = acc;
       }
 
-      // Thin, distant screen-space god-ray scatter strictly from bright sun pixels (clamped to prevent edge flashing)
-      if (uGodRayAmount > 0.001) {
+      // Thin, distant screen-space god-ray scatter strictly from bright sun pixels (zero glare on dash screens)
+      if (uGodRayAmount > 0.001 && fxWeight > 0.01) {
         vec2 rayDelta = (uSunUv - uv) * 0.042;
         vec2 sampleUv = uv;
         float glow = 0.0;
@@ -181,20 +186,67 @@ const CinematicGradeShader = {
           sampleUv += rayDelta;
           vec3 s = texture2D(tDiffuse, clamp(sampleUv, 0.0, 1.0)).rgb;
           float lum = min(dot(s, vec3(0.299, 0.587, 0.114)), 2.2);
-          glow += smoothstep(1.02, 1.75, lum) * (1.0 - float(i) / 6.0);
+          glow += smoothstep(1.08, 1.85, lum) * (1.0 - float(i) / 6.0);
         }
-        col += vec3(1.0, 0.89, 0.68) * glow * 0.011 * uGodRayAmount;
+        col += vec3(1.0, 0.89, 0.68) * glow * 0.010 * uGodRayAmount * fxWeight;
       }
 
       // Gentle linear-space contrast around 18% mid-grey (strictly positive base avoids GLSL pow(0.0, y) NaN!)
       col = clamp(col, vec3(1e-5), vec3(32.0));
-      col = pow(col / 0.18, vec3(1.06)) * 0.18;
+      vec3 graded = pow(col / 0.18, vec3(1.05)) * 0.18;
+      // Preserve untouched contrast & color accuracy on cockpit digital screens
+      col = mix(graded, col, dashProtect);
 
-      // Subtle optical edge vignette
-      float vig = 1.0 - smoothstep(0.68, 1.32, length((uv - 0.5) * vec2(1.08, 1.04)));
-      col *= mix(0.93, 1.0, vig);
+      // Subtle optical edge vignette (kept off lower dashboard edges in cockpit view)
+      float vig = 1.0 - smoothstep(0.70, 1.34, length((uv - 0.5) * vec2(1.08, 1.04)));
+      col *= mix(1.0, mix(0.94, 1.0, vig), fxWeight);
 
       gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+};
+
+// Light contrast-aware sharpening (CAS-style unsharp mask) in sRGB after SMAA + OutputPass.
+// Enhances foliage, terrain grit, and digital gauge edges without ringing or halos.
+const SharpenShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uResolution: { value: new THREE.Vector2(3840, 2160) },
+    uStrength: { value: 0.28 },
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform vec2 uResolution;
+    uniform float uStrength;
+    varying vec2 vUv;
+
+    void main() {
+      vec2 texel = 1.0 / max(vec2(1.0), uResolution);
+      vec3 c = texture2D(tDiffuse, vUv).rgb;
+      if (uStrength <= 0.001) {
+        gl_FragColor = vec4(c, 1.0);
+        return;
+      }
+
+      vec3 n = texture2D(tDiffuse, vUv + vec2(0.0, texel.y)).rgb;
+      vec3 s = texture2D(tDiffuse, vUv - vec2(0.0, texel.y)).rgb;
+      vec3 e = texture2D(tDiffuse, vUv + vec2(texel.x, 0.0)).rgb;
+      vec3 w = texture2D(tDiffuse, vUv - vec2(texel.x, 0.0)).rgb;
+
+      vec3 mn = min(c, min(min(n, s), min(e, w)));
+      vec3 mx = max(c, max(max(n, s), max(e, w)));
+      vec3 blur = (n + s + e + w) * 0.25;
+      vec3 sharp = c + (c - blur) * uStrength;
+
+      // Clamp to local 5-tap neighborhood to guarantee zero white/dark ringing halos
+      gl_FragColor = vec4(clamp(sharp, mn, mx), 1.0);
     }
   `,
 };
@@ -219,8 +271,7 @@ export function createPostProcessingRig(
       : !!gl.getExtension('EXT_color_buffer_half_float');
   const rtType = supportsHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType;
 
-  // Separate DepthTextures on ping-pong targets prevent WebGL framebuffer/texture feedback loops!
-  // (EffectComposer clones renderTarget1 -> renderTarget2 and shares depthTexture by reference if left alone.)
+  // Separate DepthTextures on ping-pong targets prevent WebGL framebuffer/texture feedback loops.
   const depthTexture1 = new THREE.DepthTexture(safeW, safeH);
   depthTexture1.type = THREE.UnsignedIntType;
   const depthTexture2 = new THREE.DepthTexture(safeW, safeH);
@@ -248,7 +299,6 @@ export function createPostProcessingRig(
   aoPass.render = (r, writeBuffer, readBuffer, deltaTime, maskActive) => {
     const srcDepth = readBuffer.depthTexture ?? null;
     if (!srcDepth || srcDepth === writeBuffer.depthTexture) {
-      // Safety guard: never allow a depth texture feedback loop
       aoPass.uniforms.uAoStrength.value = 0;
       aoPass.uniforms.tDepth.value = null;
     } else {
@@ -259,38 +309,47 @@ export function createPostProcessingRig(
   };
   composer.addPass(aoPass);
 
-  // Subtle high-threshold bloom strictly so ONLY HDR headlight bulbs & tail lights glow
+  // Quarter-resolution high-threshold bloom: cuts 4K bloom fill-rate by 75% while keeping HDR lamps glowing softly.
+  // Screens use toneMapped: false so they never cross the 1.90 threshold and never bloom.
   const bloomPass = new UnrealBloomPass(
-    new THREE.Vector2(Math.max(1, Math.floor(safeW * 0.5)), Math.max(1, Math.floor(safeH * 0.5))),
-    0.09,
-    0.22,
-    1.85
+    new THREE.Vector2(Math.max(1, Math.floor(safeW * 0.25)), Math.max(1, Math.floor(safeH * 0.25))),
+    0.08,
+    0.20,
+    1.90
   );
   composer.addPass(bloomPass);
 
   const gradePass = new ShaderPass(CinematicGradeShader);
   composer.addPass(gradePass);
 
+  // True morphological anti-aliasing (SMAA) in linear-sRGB before OutputPass (replaces blurry FXAA)
+  const smaaPass = new SMAAPass();
+  smaaPass.setSize(safeW, safeH);
+  composer.addPass(smaaPass);
+
   // Single authoritative ACES Filmic tone mapping + linear->sRGB output pass
   const outputPass = new OutputPass();
   composer.addPass(outputPass);
 
-  // Fast perceptual FXAA pass in sRGB space to eliminate foliage & road-edge shimmering
-  const fxaaPass = new ShaderPass(FXAAShader);
-  const initPr = renderer.getPixelRatio();
-  fxaaPass.material.uniforms['resolution'].value.set(1 / (safeW * initPr), 1 / (safeH * initPr));
-  composer.addPass(fxaaPass);
+  // Subtle ringing-free adaptive sharpening in sRGB space for razor-sharp foliage, road texture & cockpit text
+  const sharpenPass = new ShaderPass(SharpenShader);
+  sharpenPass.uniforms.uResolution.value.set(safeW, safeH);
+  sharpenPass.uniforms.uStrength.value = 0.28;
+  composer.addPass(sharpenPass);
 
   const setPreset = (preset: GraphicsPreset) => {
     if (preset === 'low') {
       aoPass.uniforms.uSamples.value = 4;
-      aoPass.uniforms.uAoStrength.value = 0.28;
+      aoPass.uniforms.uAoStrength.value = 0.26;
+      sharpenPass.uniforms.uStrength.value = 0.24;
     } else if (preset === 'medium') {
       aoPass.uniforms.uSamples.value = 6;
-      aoPass.uniforms.uAoStrength.value = 0.36;
+      aoPass.uniforms.uAoStrength.value = 0.34;
+      sharpenPass.uniforms.uStrength.value = 0.28;
     } else {
-      aoPass.uniforms.uSamples.value = 8;
-      aoPass.uniforms.uAoStrength.value = 0.44;
+      aoPass.uniforms.uSamples.value = 6;
+      aoPass.uniforms.uAoStrength.value = 0.40;
+      sharpenPass.uniforms.uStrength.value = 0.30;
     }
   };
 
@@ -299,24 +358,29 @@ export function createPostProcessingRig(
     aoPass,
     bloomPass,
     gradePass,
+    smaaPass,
     outputPass,
-    fxaaPass,
+    sharpenPass,
     setPreset,
     resize: (w: number, h: number, pr: number) => {
       const rw = Math.max(1, w);
       const rh = Math.max(1, h);
+      const pw = Math.max(1, Math.round(rw * pr));
+      const ph = Math.max(1, Math.round(rh * pr));
       composer.setPixelRatio(pr);
       composer.setSize(rw, rh);
-      aoPass.uniforms.uResolution.value.set(rw * pr, rh * pr);
-      bloomPass.resolution.set(Math.max(1, Math.floor(rw * 0.5)), Math.max(1, Math.floor(rh * 0.5)));
-      fxaaPass.material.uniforms['resolution'].value.set(1 / (rw * pr), 1 / (rh * pr));
+      aoPass.uniforms.uResolution.value.set(pw, ph);
+      bloomPass.resolution.set(Math.max(1, Math.floor(pw * 0.25)), Math.max(1, Math.floor(ph * 0.25)));
+      smaaPass.setSize(pw, ph);
+      sharpenPass.uniforms.uResolution.value.set(pw, ph);
     },
     update: (opts) => {
       aoPass.uniforms.uCameraNear.value = camera.near;
       aoPass.uniforms.uCameraFar.value = camera.far;
       bloomPass.enabled = opts.bloom;
       gradePass.uniforms.uTime.value = opts.time;
-      gradePass.uniforms.uBlurAmount.value = opts.motionBlur ? Math.min(1, opts.speedNorm) : 0;
+      gradePass.uniforms.uCockpitMask.value = opts.cockpitMode ? 1 : 0;
+      gradePass.uniforms.uBlurAmount.value = opts.motionBlur && !opts.cockpitMode ? Math.min(1, opts.speedNorm) : 0;
       gradePass.uniforms.uHeatHaze.value = opts.heatHaze ? 1 : 0;
       gradePass.uniforms.uGodRayAmount.value = opts.godRays ? opts.sunVisible : 0;
       gradePass.uniforms.uSunUv.value.set(opts.sunScreenX, opts.sunScreenY);
@@ -331,7 +395,8 @@ export function createPostProcessingRig(
       composer.renderTarget2.dispose();
       aoPass.material.dispose();
       gradePass.material.dispose();
-      fxaaPass.material.dispose();
+      sharpenPass.material.dispose();
+      smaaPass.dispose();
       bloomPass.dispose();
       outputPass.dispose();
       composer.dispose();

@@ -1,0 +1,5 @@
+{
+  "playerVehicle": null,
+  "expectedPath": "/models/uaz.glb",
+  "notes": "Place uaz.glb at public/models/uaz.glb and set playerVehicle to \"/models/uaz.glb\" to auto-load it on startup. You can also load any .glb directly via Showroom -> Load GLB."
+}

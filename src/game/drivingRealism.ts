@@ -594,15 +594,74 @@ export function computeSteeringHandTargets(
 // 5. GENERALIZED COCKPIT HAND ACTIONS (one hand acts, opposite hand steers)
 // ---------------------------------------------------------------------------
 
+export type HeadlightMode = 'off' | 'low' | 'high';
+
+export function cycleHeadlightMode(current: HeadlightMode): HeadlightMode {
+  if (current === 'off') return 'low';
+  if (current === 'low') return 'high';
+  return 'off';
+}
+
+export function getEffectiveHeadlightMode(mode: HeadlightMode, passLight: boolean): HeadlightMode {
+  return passLight ? 'high' : mode;
+}
+
+export type WiperMode = 'off' | 'slow' | 'fast';
+
+/** Cycles windscreen wipers: OFF -> SLOW -> FAST -> OFF. */
+export function cycleWiperMode(current: WiperMode): WiperMode {
+  if (current === 'off') return 'slow';
+  if (current === 'slow') return 'fast';
+  return 'off';
+}
+
+export interface WiperMudPassResult {
+  nextAlpha: number;
+  nextSmear: number;
+  cleared: boolean;
+}
+
+/**
+ * Pure wetness-aware wiper pass model for windshield mud splats:
+ * - Dry wiping (!washerActive && rainIntensity < 0.08): DOES NOT remove mud; only SMEARS it.
+ * - Wet wiping (washerActive || rainIntensity >= 0.08): smears on the first passes, then clears.
+ */
+export function applyWiperPassToMud(
+  alpha: number,
+  smear: number,
+  washerActive: boolean,
+  rainIntensity: number,
+  stepDt: number
+): WiperMudPassResult {
+  const isWet = washerActive || rainIntensity >= 0.08;
+  if (!isWet) {
+    const nextSmear = clamp(smear + (0.35 + stepDt * 1.4), 0, 1);
+    return { nextAlpha: Math.max(0.28, alpha), nextSmear, cleared: false };
+  }
+  const wetStrength = washerActive ? 1.0 : clamp(0.28 + rainIntensity * 0.72, 0.25, 0.95);
+  // First wet pass builds smear streak before subsequent passes dissolve it clean
+  const nextSmear = alpha > 0.35 ? clamp(smear + 0.32 * wetStrength, 0, 1) : Math.max(0, smear - (0.55 + stepDt * 2.8) * wetStrength);
+  const removal = (washerActive ? 0.56 : 0.24 + rainIntensity * 0.42) * (0.4 + stepDt * 3.0);
+  const nextAlpha = Math.max(0, alpha - removal);
+  return {
+    nextAlpha,
+    nextSmear: nextAlpha <= 0.05 ? 0 : nextSmear,
+    cleared: nextAlpha <= 0.05,
+  };
+}
+
 export type HandActionType =
   | 'gear'
   | 'ignition'
   | 'horn'
   | 'lights'
   | 'wipers'
+  | 'washer'
   | 'door'
   | 'transfer'
   | 'diff'
+  | 'dome'
+  | 'handbrake'
   | 'touchscreen';
 
 export type HandSide = 'left' | 'right';
@@ -620,13 +679,16 @@ export interface HandActionState {
 const HAND_ACTION_SIDE: Record<HandActionType, HandSide> = {
   gear: 'left',
   wipers: 'left',
+  washer: 'left',
   transfer: 'left',
   diff: 'left',
+  handbrake: 'left',
   touchscreen: 'left',
   ignition: 'right',
   horn: 'right',
   lights: 'right',
   door: 'right',
+  dome: 'right',
 };
 
 const HAND_ACTION_DURATION: Record<HandActionType, number> = {
@@ -635,9 +697,12 @@ const HAND_ACTION_DURATION: Record<HandActionType, number> = {
   horn: 0.36,
   lights: 0.44,
   wipers: 0.44,
+  washer: 0.46,
   door: 0.54,
   transfer: 0.56,
   diff: 0.46,
+  dome: 0.5,
+  handbrake: 0.52,
   touchscreen: 0.48,
 };
 
